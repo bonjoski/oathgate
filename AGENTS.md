@@ -1,8 +1,7 @@
 # `oathgate` AI Agent Guidelines
 
 > **Repository:** `bonjoski/oathgate` (🟢 `PUBLIC_OSS` Safe Harbor)  
-> **Scope:** `bonjoski/oathgate` (`.coppermind.yaml`)  
-> **Parent Blueprint:** `spanreed/docs/plans/accepted/2026-11-25-oathgate-cow-time-travel-checkpoints-rfc.md` (`RFC-2026-11-25-62`)
+> **Scope:** `bonjoski/oathgate` (`.coppermind.yaml`)
 
 ## Architectural Invariants
 
