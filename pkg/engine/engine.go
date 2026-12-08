@@ -3,7 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -621,11 +621,11 @@ func resolveWorktreeIdentity(worktree string) (realPath, repoHash, wtID string, 
 	if err != nil || !fi.IsDir() {
 		return "", "", "", fmt.Errorf("worktree %q is not a directory", worktree)
 	}
-	wtSum := sha256.Sum256([]byte(real))
+	wtSum := sha512.Sum512([]byte(real))
 	wtID = hex.EncodeToString(wtSum[:8])
 
 	repoKey := filepath.Base(real)
-	repoSum := sha256.Sum256([]byte(repoKey + ":" + real))
+	repoSum := sha512.Sum512([]byte(repoKey + ":" + real))
 	repoHash = hex.EncodeToString(repoSum[:8])
 	return real, repoHash, wtID, nil
 }
@@ -667,7 +667,7 @@ func readGitHead(dir string) (headSHA, branch string) {
 }
 
 func computeQuickFingerprint(dir, gitHead string) string {
-	h := sha256.New()
+	h := sha512.New()
 	_, _ = io.WriteString(h, gitHead)
 	entries, err := os.ReadDir(dir)
 	if err == nil {
@@ -717,7 +717,7 @@ func indexRegularFiles(rootDir string) (map[string]string, error) {
 			}
 			if fi.Mode()&os.ModeSymlink != 0 {
 				target, _ := root.Readlink(rel)
-				sum := sha256.Sum256([]byte("symlink:" + target))
+				sum := sha512.Sum512([]byte("symlink:" + target))
 				out[rel] = hex.EncodeToString(sum[:8])
 				continue
 			}
@@ -732,7 +732,7 @@ func indexRegularFiles(rootDir string) (map[string]string, error) {
 				if err != nil {
 					continue
 				}
-				h := sha256.New()
+				h := sha512.New()
 				_, _ = io.Copy(h, io.LimitReader(f, 8*1024*1024))
 				_ = f.Close()
 				out[rel] = hex.EncodeToString(h.Sum(nil)[:16])

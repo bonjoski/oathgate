@@ -3,6 +3,7 @@ package ledger
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha512"
 	"database/sql"
 	"encoding/hex"
 	"errors"
@@ -131,8 +132,60 @@ CREATE TABLE IF NOT EXISTS snapshots (
 CREATE INDEX IF NOT EXISTS idx_snapshots_wt_created ON snapshots(worktree_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_snapshots_created ON snapshots(created_at DESC);
 `
-	_, err := db.Exec(ddl)
-	return err
+	if _, err := db.Exec(ddl); err != nil {
+		return err
+	}
+	return migrateSHA512WorktreeIDs(db)
+}
+
+// migrateSHA512WorktreeIDs idempotently migrates legacy v0.1.0 worktree_id/repo_hash
+// digests to CNSA 2.0 SHA-512 using the persisted repo_root column so existing snapshots
+// remain queryable without retaining SHA-256 code.
+func migrateSHA512WorktreeIDs(db *sql.DB) error {
+	rows, err := db.Query(`SELECT DISTINCT repo_root, worktree_id, repo_hash FROM snapshots WHERE repo_root != ''`)
+	if err != nil {
+		return err
+	}
+	type rowItem struct {
+		repoRoot   string
+		worktreeID string
+		repoHash   string
+	}
+	var pending []rowItem
+	for rows.Next() {
+		var r rowItem
+		if err := rows.Scan(&r.repoRoot, &r.worktreeID, &r.repoHash); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		wtSum := sha512.Sum512([]byte(r.repoRoot))
+		wantWT := hex.EncodeToString(wtSum[:8])
+		repoSum := sha512.Sum512([]byte(filepath.Base(r.repoRoot) + ":" + r.repoRoot))
+		wantRH := hex.EncodeToString(repoSum[:8])
+		if r.worktreeID != wantWT || r.repoHash != wantRH {
+			pending = append(pending, rowItem{repoRoot: r.repoRoot, worktreeID: wantWT, repoHash: wantRH})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	if len(pending) == 0 {
+		return nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, p := range pending {
+		if _, err := tx.Exec(`UPDATE snapshots SET worktree_id = ?, repo_hash = ? WHERE repo_root = ?`,
+			p.worktreeID, p.repoHash, p.repoRoot); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // Insert records a new immutable Snapshot node in the DAG.
