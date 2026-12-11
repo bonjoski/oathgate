@@ -37,10 +37,10 @@ type CloneOptions struct {
 
 // CloneStats reports cloning telemetry and backend used.
 type CloneStats struct {
-	Backend       string `json:"backend"`
-	EntriesCloned int    `json:"entries_cloned"`
-	BytesLogical  int64  `json:"bytes_logical"`
-	SetuidStripped int   `json:"setuid_stripped"`
+	Backend        string `json:"backend"`
+	EntriesCloned  int    `json:"entries_cloned"`
+	BytesLogical   int64  `json:"bytes_logical"`
+	SetuidStripped int    `json:"setuid_stripped"`
 }
 
 // Cloner abstracts OS Copy-on-Write tree cloning.

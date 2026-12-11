@@ -20,9 +20,9 @@ import (
 var (
 	snapIDRe = regexp.MustCompile(`^og-[0-9]{8}-[0-9a-f]{8}$`)
 
-	ErrInvalidSnapID   = errors.New("invalid snapshot ID (must match ^og-YYYYMMDD-<8-hex>$)")
-	ErrSnapNotFound    = errors.New("snapshot not found")
-	ErrSymlinkRefused  = errors.New("oathgate security violation: symlink refused fail-closed")
+	ErrInvalidSnapID  = errors.New("invalid snapshot ID (must match ^og-YYYYMMDD-<8-hex>$)")
+	ErrSnapNotFound   = errors.New("snapshot not found")
+	ErrSymlinkRefused = errors.New("oathgate security violation: symlink refused fail-closed")
 )
 
 // Snapshot represents an immutable local workspace checkpoint in the SQLite WAL DAG.
