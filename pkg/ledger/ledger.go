@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -23,7 +24,108 @@ var (
 	ErrInvalidSnapID  = errors.New("invalid snapshot ID (must match ^og-YYYYMMDD-<8-hex>$)")
 	ErrSnapNotFound   = errors.New("snapshot not found")
 	ErrSymlinkRefused = errors.New("oathgate security violation: symlink refused fail-closed")
+	ErrUnsafeLedger   = errors.New("oathgate security violation: unsafe ledger file ownership or permissions")
+	ErrCorruptLedger  = errors.New("oathgate ledger integrity check failed")
 )
+
+// HealthReport describes the read-only health of an existing SQLite ledger database.
+type HealthReport struct {
+	JournalMode         string
+	SnapshotTableExists bool
+	FileMode            os.FileMode
+}
+
+// VerifyFilesSafe Lstat-verifies dbPath and its SQLite WAL sidecars (-wal, -shm),
+// failing closed on symlinks, non-regular files, foreign non-root UIDs, or 0o022 write bits.
+func VerifyFilesSafe(dbPath string) error {
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		return err
+	}
+	for _, candidate := range []string{absPath, absPath + "-wal", absPath + "-shm"} {
+		fi, err := os.Lstat(candidate)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("%w: lstat %q: %v", ErrUnsafeLedger, candidate, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: ledger file %q", ErrSymlinkRefused, candidate)
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("%w: %q is not a regular file", ErrUnsafeLedger, candidate)
+		}
+		if err := verifyFileOwnershipAndModeUnix(candidate, fi); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// InspectReadOnly validates dbPath (and any -wal/-shm sidecars) without mutating disk,
+// creating directories/files, chmodding permissions, or running schema migrations.
+func InspectReadOnly(dbPath string) (*HealthReport, error) {
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := VerifyFilesSafe(absPath); err != nil {
+		return nil, err
+	}
+	fi, err := os.Lstat(absPath)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Size() == 0 {
+		return nil, fmt.Errorf("%w: %q is empty (0 bytes)", ErrCorruptLedger, absPath)
+	}
+
+	u := &url.URL{Scheme: "file", Path: filepath.ToSlash(absPath)}
+	q := url.Values{}
+	q.Set("mode", "ro")
+	q.Add("_pragma", "query_only(ON)")
+	q.Add("_pragma", "busy_timeout(5000)")
+	// When no -wal sidecar exists, immutable=1 guarantees SQLite will not create -shm/-wal files.
+	if _, walErr := os.Lstat(absPath + "-wal"); os.IsNotExist(walErr) {
+		q.Set("immutable", "1")
+	}
+	u.RawQuery = q.Encode()
+
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return nil, fmt.Errorf("%w: open read-only: %v", ErrCorruptLedger, err)
+	}
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(1)
+
+	var checkRes string
+	if err := db.QueryRow(`PRAGMA quick_check`).Scan(&checkRes); err != nil {
+		return nil, fmt.Errorf("%w: PRAGMA quick_check: %v", ErrCorruptLedger, err)
+	}
+	if !strings.EqualFold(strings.TrimSpace(checkRes), "ok") {
+		return nil, fmt.Errorf("%w: PRAGMA quick_check returned %q", ErrCorruptLedger, checkRes)
+	}
+
+	var journalMode string
+	if err := db.QueryRow(`PRAGMA journal_mode`).Scan(&journalMode); err != nil {
+		return nil, fmt.Errorf("%w: PRAGMA journal_mode: %v", ErrCorruptLedger, err)
+	}
+
+	var tableCount int
+	if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='snapshots'`).Scan(&tableCount); err != nil {
+		return nil, fmt.Errorf("%w: schema check: %v", ErrCorruptLedger, err)
+	}
+	if tableCount == 0 {
+		return nil, fmt.Errorf("%w: missing required snapshots table in %q", ErrCorruptLedger, absPath)
+	}
+
+	return &HealthReport{
+		JournalMode:         strings.ToLower(strings.TrimSpace(journalMode)),
+		SnapshotTableExists: true,
+		FileMode:            fi.Mode().Perm(),
+	}, nil
+}
 
 // Snapshot represents an immutable local workspace checkpoint in the SQLite WAL DAG.
 type Snapshot struct {
@@ -76,8 +178,8 @@ func Open(dbPath string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if fi, err := os.Lstat(absPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("%w: ledger db %q", ErrSymlinkRefused, absPath)
+	if err := VerifyFilesSafe(absPath); err != nil {
+		return nil, err
 	}
 	if err := os.MkdirAll(filepath.Dir(absPath), 0o700); err != nil {
 		return nil, err
