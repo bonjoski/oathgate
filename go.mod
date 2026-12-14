@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/bonjoski/tinmind v0.1.0
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 	modernc.org/sqlite v1.63.0
 )
 
