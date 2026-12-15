@@ -54,8 +54,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdPin(rest, stdout, stderr)
 	case "gc", "prune":
 		return cmdGC(rest, stdout, stderr)
+	case "verify":
+		return cmdVerify(rest, stdout, stderr)
 	case "doctor":
 		return cmdDoctor(rest, stdout, stderr)
+	case "completion":
+		return cmdCompletion(rest, stdout, stderr)
 	default:
 		asJSON := resolveJSONFlag(args, defaultJSONOutput())
 		showWhy := resolveBoolFlag(args, "why")
@@ -74,7 +78,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			Code:           "OATHGATE_UNKNOWN_COMMAND",
 			Summary:        fmt.Sprintf("unknown command %q", sub),
 			RemediationCmd: "oathgate --help",
-			WhyOneLiner:    "Supported commands: snap, list, diff, rewind, branch, pin, gc, doctor, version.",
+			WhyOneLiner:    "Supported commands: snap, list, diff, rewind, branch, pin, gc, verify, doctor, completion, version.",
 			ExitCode:       ux.ExitUsageErr,
 		}, asJSON, showWhy)
 	}
@@ -84,28 +88,31 @@ func printHelp(w io.Writer) {
 	_, _ = fmt.Fprintf(w, `oathgate v%s — Instant Copy-on-Write time-travel checkpoints for coding agents
 
 Quickstart:
-  oathgate snap -m "before refactor"   # Capture O(1) CoW snapshot
+  oathgate snap -m "before refactor"   # Capture O(1) CoW snapshot (SHA-512 verified)
   oathgate diff latest                 # Inspect secret-redacted changes
   oathgate rewind latest               # Atomically roll back (auto-takes safety snap)
 
 Core:
-  oathgate snap [-m <label>] [--pin] [--trace-id <id>]  Take an O(1) CoW snapshot of the current worktree
-  oathgate list [--limit 25] [--json]                   List checkpoints for this worktree
-  oathgate diff [<snap-id|latest>] [--json]             Show secret-redacted diff vs a checkpoint
-  oathgate rewind [<snap-id|latest>] [--record-dead-end] Atomically rewind (auto-takes safety snap first)
-  oathgate branch <snap-id> <target-dir>                Materialize a checkpoint into a parallel directory
+  oathgate snap [-m <label>] [--pin] [--trace-id <id>] [-q]  Take an O(1) CoW snapshot
+  oathgate list [--limit 25] [--json]                        List checkpoints for this worktree
+  oathgate diff [<snap-id|latest>] [--json]                  Show secret-redacted diff vs a checkpoint
+  oathgate rewind [<snap-id|latest>] [--dry-run|-n]          Atomically rewind (auto-takes safety snap first)
+  oathgate branch <snap-id> <target-dir>                     Materialize a checkpoint into a parallel directory
 
-Retention:
-  oathgate pin <snap-id> [--unpin]                      Exempt/unexempt a snapshot from FIFO GC
-  oathgate gc [--max-snaps 25] [--max-hours 72]         Prune old unpinned checkpoints
+Retention & Integrity:
+  oathgate pin <snap-id> [--unpin]                           Exempt/unexempt a snapshot from FIFO GC
+  oathgate gc [--max-snaps 25] [--max-hours 72] [--dry-run]  Prune old unpinned checkpoints
+  oathgate verify [<snap-id|latest>] [--json]                Verify CNSA 2.0 SHA-512 integrity (exit 3 on tamper)
 
 Diagnostics:
-  oathgate doctor [--strict] [--json]                   Verify CoW backend, store permissions, and WAL DB
-  oathgate version [--json]                             Print version and build provenance
+  oathgate doctor [--fix [--dry-run]] [--strict] [--json]    Verify CoW backend, 0700/0600 perms, and WAL DB
+  oathgate completion <bash|zsh|fish>                        Generate shell completions
+  oathgate version [--json]                                  Print version and build provenance
 
-Environment:
+Environment & Exit Codes:
   OATHGATE_HOME         Override checkpoint store directory (default ~/.oathgate)
-  OATHGATE_OUTPUT=json  Default all commands and errors to structured JSON output
+  OATHGATE_OUTPUT=json  Default output and errors to JSON (also --error-format=json)
+  Exit Codes:           0 ok | 1 runtime | 2 usage | 3 tamper detected | 10 policy deny | 11 not found | 126 unsafe store
 
 Run `+"`oathgate <command> --help`"+` for subcommand flags.
 `, version.Version)
@@ -146,10 +153,12 @@ func cmdSnap(args []string, stdout, stderr io.Writer) int {
 	traceID := fs.String("trace-id", "", "optional Tinmind trace ID bookmark (auto-reads TINMIND_SESSION_ID)")
 	worktree := fs.String("dir", "", "target worktree directory (default cwd)")
 	home := fs.String("home", "", "override oathgate store directory")
+	quiet := fs.Bool("quiet", false, "print only the snapshot ID on success")
+	quietShort := fs.Bool("q", false, "alias for --quiet")
 	asJSON := fs.Bool("json", defaultJSONOutput(), "output JSON")
 	showWhy := fs.Bool("why", false, "show deep explanation on error")
 
-	if code, ok := parseOathgateFlags(fs, args, stdout, stderr, "Usage: oathgate snap [-m <label>] [--pin] [--trace-id <id>] [--dir <path>] [--home <dir>] [--json]", "OATHGATE_SNAP_FLAGS", "oathgate snap -m \"before refactor\""); !ok {
+	if code, ok := parseOathgateFlags(fs, args, stdout, stderr, "Usage: oathgate snap [-m <label>] [--pin] [--trace-id <id>] [--dir <path>] [--home <dir>] [-q|--quiet] [--json]", "OATHGATE_SNAP_FLAGS", "oathgate snap -m \"before refactor\""); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
@@ -177,6 +186,10 @@ func cmdSnap(args []string, stdout, stderr io.Writer) int {
 		return ux.ExitOK
 	}
 	s := res.Snapshot
+	if *quiet || *quietShort {
+		_, _ = fmt.Fprintln(stdout, s.ID)
+		return ux.ExitOK
+	}
 	tag := ""
 	if res.Deduplicated {
 		tag = " (deduplicated)"
@@ -297,13 +310,15 @@ func cmdRewind(args []string, stdout, stderr io.Writer) int {
 	reason := fs.String("reason", "", "why this path is being rewound")
 	recordDeadEnd := fs.Bool("record-dead-end", false, "record sanitized dead_end lesson in coppermind")
 	noSafety := fs.Bool("no-safety-snap", false, "skip automatic pre-rewind safety snapshot")
+	dryRun := fs.Bool("dry-run", false, "preview changes that rewind would restore without modifying files")
+	dryRunShort := fs.Bool("n", false, "alias for --dry-run")
 	worktree := fs.String("dir", "", "target worktree directory")
 	home := fs.String("home", "", "override oathgate store directory")
 	asJSON := fs.Bool("json", defaultJSONOutput(), "output JSON")
 	showWhy := fs.Bool("why", false, "show deep explanation on error")
 
 	snapArg, flagArgs := extractPositional(args)
-	if code, ok := parseOathgateFlags(fs, flagArgs, stdout, stderr, "Usage: oathgate rewind [<snap-id|latest>] [--reason <text>] [--record-dead-end] [--no-safety-snap] [--dir <path>] [--home <dir>] [--json]", "OATHGATE_REWIND_FLAGS", "oathgate rewind latest"); !ok {
+	if code, ok := parseOathgateFlags(fs, flagArgs, stdout, stderr, "Usage: oathgate rewind [<snap-id|latest>] [--reason <text>] [--record-dead-end] [--no-safety-snap] [--dry-run|-n] [--dir <path>] [--home <dir>] [--json]", "OATHGATE_REWIND_FLAGS", "oathgate rewind latest"); !ok {
 		return code
 	}
 	if snapArg != "" && fs.NArg() > 0 {
@@ -328,12 +343,22 @@ func cmdRewind(args []string, stdout, stderr io.Writer) int {
 		Reason:        *reason,
 		RecordDeadEnd: *recordDeadEnd,
 		NoSafetySnap:  *noSafety,
+		DryRun:        *dryRun || *dryRunShort,
 	})
 	if err != nil {
 		return renderErr(stderr, err, *asJSON, *showWhy)
 	}
 	if *asJSON {
 		_ = json.NewEncoder(stdout).Encode(res)
+		return ux.ExitOK
+	}
+	if res.DryRun {
+		added, mod, del := 0, 0, 0
+		if res.PlannedDiff != nil {
+			added, mod, del = res.PlannedDiff.Added, res.PlannedDiff.Modified, res.PlannedDiff.Deleted
+		}
+		_, _ = fmt.Fprintf(stdout, "dry-run: would rewind worktree to %s (%s): +%d, ~%d, -%d vs current\n",
+			res.RestoredSnapID, res.Backend, added, mod, del)
 		return ux.ExitOK
 	}
 	_, _ = fmt.Fprintf(stdout, "✓ oathgate: rewound worktree to %s (%s)\n", res.RestoredSnapID, res.Backend)
@@ -455,11 +480,13 @@ func cmdGC(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(io.Discard)
 	maxSnaps := fs.Int("max-snaps", engine.DefaultMaxSnapsPerWorktree, "max unpinned snapshots per worktree")
 	maxHours := fs.Int("max-hours", 72, "max unpinned snapshot age in hours")
+	dryRun := fs.Bool("dry-run", false, "report snapshots that would be removed without deleting")
+	dryRunShort := fs.Bool("n", false, "alias for --dry-run")
 	home := fs.String("home", "", "override oathgate store directory")
 	asJSON := fs.Bool("json", defaultJSONOutput(), "output JSON")
 	showWhy := fs.Bool("why", false, "show deep explanation on error")
 
-	if code, ok := parseOathgateFlags(fs, args, stdout, stderr, "Usage: oathgate gc [--max-snaps 25] [--max-hours 72] [--home <dir>] [--json]", "OATHGATE_GC_FLAGS", "oathgate gc --max-snaps 25 --max-hours 72"); !ok {
+	if code, ok := parseOathgateFlags(fs, args, stdout, stderr, "Usage: oathgate gc [--max-snaps 25] [--max-hours 72] [--dry-run|-n] [--home <dir>] [--json]", "OATHGATE_GC_FLAGS", "oathgate gc --max-snaps 25 --max-hours 72"); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
@@ -474,6 +501,7 @@ func cmdGC(args []string, stdout, stderr io.Writer) int {
 	rep, err := eng.GC(context.Background(), engine.GCOptions{
 		MaxSnapsPerWorktree: *maxSnaps,
 		MaxAge:              time.Duration(*maxHours) * time.Hour,
+		DryRun:              *dryRun || *dryRunShort,
 	})
 	if err != nil {
 		return renderErr(stderr, err, *asJSON, *showWhy)
@@ -482,7 +510,62 @@ func cmdGC(args []string, stdout, stderr io.Writer) int {
 		_ = json.NewEncoder(stdout).Encode(rep)
 		return ux.ExitOK
 	}
+	if rep.DryRun {
+		_, _ = fmt.Fprintf(stdout, "dry-run: oathgate gc would remove %d, keep %d (%d pinned)\n", rep.Removed, rep.Kept, rep.Pinned)
+		for _, id := range rep.WouldRemove {
+			_, _ = fmt.Fprintf(stdout, "  would remove %s\n", id)
+		}
+		return ux.ExitOK
+	}
 	_, _ = fmt.Fprintf(stdout, "✓ oathgate gc: removed %d, kept %d (%d pinned)\n", rep.Removed, rep.Kept, rep.Pinned)
+	return ux.ExitOK
+}
+
+func cmdVerify(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	worktree := fs.String("dir", "", "target worktree directory")
+	home := fs.String("home", "", "override oathgate store directory")
+	asJSON := fs.Bool("json", defaultJSONOutput(), "output JSON")
+	showWhy := fs.Bool("why", false, "show deep explanation on error")
+
+	snapArg, flagArgs := extractPositional(args)
+	if code, ok := parseOathgateFlags(fs, flagArgs, stdout, stderr, "Usage: oathgate verify [<snap-id|latest>] [--dir <path>] [--home <dir>] [--json]", "OATHGATE_VERIFY_FLAGS", "oathgate verify latest"); !ok {
+		return code
+	}
+	if snapArg != "" && fs.NArg() > 0 {
+		return renderUsage(stderr, "OATHGATE_VERIFY_ARGS", fmt.Sprintf("unexpected extra argument %q", fs.Arg(0)), "oathgate verify [<snap-id|latest>]", *asJSON, *showWhy)
+	}
+	if snapArg == "" {
+		if fs.NArg() > 1 {
+			return renderUsage(stderr, "OATHGATE_VERIFY_ARGS", fmt.Sprintf("unexpected extra argument %q", fs.Arg(1)), "oathgate verify [<snap-id|latest>]", *asJSON, *showWhy)
+		}
+		if fs.NArg() == 1 {
+			snapArg = fs.Arg(0)
+		}
+	}
+
+	eng, err := engine.Open(*home)
+	if err != nil {
+		return renderErr(stderr, err, *asJSON, *showWhy)
+	}
+	defer func() { _ = eng.Close() }()
+
+	rep, err := eng.Verify(context.Background(), *worktree, snapArg)
+	if err != nil {
+		return renderErr(stderr, err, *asJSON, *showWhy)
+	}
+	if *asJSON {
+		_ = json.NewEncoder(stdout).Encode(rep)
+		return ux.ExitOK
+	}
+	if rep.LegacyNoDigest {
+		_, _ = fmt.Fprintf(stdout, "⚠ oathgate: snapshot %s has no legacy content_digest recorded (actual %s, %d entries)\n",
+			rep.SnapID, rep.ActualDigest[:23]+"...", rep.FileCount)
+		return ux.ExitOK
+	}
+	_, _ = fmt.Fprintf(stdout, "✓ oathgate: snapshot %s verified (%s, %d entries)\n",
+		rep.SnapID, rep.ActualDigest[:23]+"...", rep.FileCount)
 	return ux.ExitOK
 }
 
@@ -498,15 +581,19 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(io.Discard)
 	home := fs.String("home", "", "override oathgate store directory")
 	strict := fs.Bool("strict", false, "fail non-zero on uninitialized, warn, or fail checks")
+	fix := fs.Bool("fix", false, "safely tighten store and ledger permissions (0700 dirs, 0600 files)")
+	dryRun := fs.Bool("dry-run", false, "preview --fix permission changes without modifying disk")
+	dryRunShort := fs.Bool("n", false, "alias for --dry-run")
 	asJSON := fs.Bool("json", defaultJSONOutput(), "output JSON")
 	showWhy := fs.Bool("why", false, "show deep explanation on error")
 
-	if code, ok := parseOathgateFlags(fs, args, stdout, stderr, "Usage: oathgate doctor [--home <dir>] [--strict] [--json]", "OATHGATE_DOCTOR_FLAGS", "oathgate doctor"); !ok {
+	if code, ok := parseOathgateFlags(fs, args, stdout, stderr, "Usage: oathgate doctor [--home <dir>] [--strict] [--fix [--dry-run|-n]] [--json]", "OATHGATE_DOCTOR_FLAGS", "oathgate doctor"); !ok {
 		return code
 	}
 	if fs.NArg() > 0 {
 		return renderUsage(stderr, "OATHGATE_DOCTOR_ARGS", fmt.Sprintf("unexpected argument %q", fs.Arg(0)), "oathgate doctor [--strict] [--json]", *asJSON, *showWhy)
 	}
+	isDryRun := *dryRun || *dryRunShort
 
 	homePath := strings.TrimSpace(*home)
 	var err error
@@ -522,7 +609,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 	}
 
 	backendName := cloner.New().BackendName()
-	checks := make([]doctorCheck, 0, 3)
+	checks := make([]doctorCheck, 0, 5)
 	overallStatus := "ok"
 	exitCode := ux.ExitOK
 
@@ -564,33 +651,66 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 		if !homeFI.IsDir() {
 			return renderErr(stderr, fmt.Errorf("%w: %s is not a directory", engine.ErrUnsafeHomeDir, absHome), *asJSON, *showWhy)
 		}
+
+		perm := homeFI.Mode().Perm()
+		remediatedHome := false
+		if *fix && !isDryRun && runtime.GOOS != "windows" && perm&0o077 != 0 {
+			if ferr := chmodDirNoFollow(absHome, 0o700); ferr != nil {
+				return renderErr(stderr, ferr, *asJSON, *showWhy)
+			}
+			homeFI, err = os.Lstat(absHome)
+			if err != nil {
+				return renderErr(stderr, fmt.Errorf("%w: %v", engine.ErrUnsafeHomeDir, err), *asJSON, *showWhy)
+			}
+			perm = homeFI.Mode().Perm()
+			remediatedHome = true
+		}
+
 		if err := engine.VerifySafePathOwnershipAndWritable(absHome, homeFI); err != nil {
 			return renderErr(stderr, err, *asJSON, *showWhy)
 		}
-		perm := homeFI.Mode().Perm()
 		if runtime.GOOS != "windows" && perm&0o077 != 0 {
+			detail := fmt.Sprintf("%s has mode %04o (recommend 0700)", ux.SanitizeSingleLine(absHome), perm)
+			rem := "oathgate doctor --fix"
+			if *fix && isDryRun {
+				detail = fmt.Sprintf("dry-run: would tighten %s from %04o to 0700", ux.SanitizeSingleLine(absHome), perm)
+			}
 			checks = append(checks, doctorCheck{
 				Name:        "store-dir",
 				Status:      "warn",
-				Detail:      fmt.Sprintf("%s has mode %04o (recommend 0700)", ux.SanitizeSingleLine(absHome), perm),
-				Remediation: fmt.Sprintf("chmod 0700 %q", ux.SanitizeSingleLine(absHome)),
+				Detail:      detail,
+				Remediation: rem,
 			})
 			overallStatus = "degraded"
 			exitCode = ux.ExitGeneralErr
 		} else {
+			detail := fmt.Sprintf("%s verified non-symlink mode %04o", ux.SanitizeSingleLine(absHome), perm)
+			if remediatedHome {
+				detail = fmt.Sprintf("%s tightened via O_NOFOLLOW to mode %04o", ux.SanitizeSingleLine(absHome), perm)
+			}
 			checks = append(checks, doctorCheck{
 				Name:   "store-dir",
 				Status: "pass",
-				Detail: fmt.Sprintf("%s verified non-symlink mode %04o", ux.SanitizeSingleLine(absHome), perm),
+				Detail: detail,
 			})
 		}
 
-		dbPath := filepath.Join(absHome, "ledger.db")
-		if err := ledger.VerifyFilesSafe(dbPath); err != nil {
-			return renderErr(stderr, err, *asJSON, *showWhy)
+		if lerr := inspectLocksDirSafety(filepath.Join(absHome, "locks")); lerr != nil {
+			return renderErr(stderr, lerr, *asJSON, *showWhy)
 		}
+
+		dbPath := filepath.Join(absHome, "ledger.db")
+		if *fix && !isDryRun {
+			if ferr := fixLedgerFilesInRoot(absHome); ferr != nil {
+				return renderErr(stderr, ferr, *asJSON, *showWhy)
+			}
+		}
+
 		_, dbErr := os.Lstat(dbPath)
 		if os.IsNotExist(dbErr) {
+			if err := ledger.VerifyFilesSafe(dbPath); err != nil {
+				return renderErr(stderr, err, *asJSON, *showWhy)
+			}
 			if overallStatus == "ok" {
 				overallStatus = "uninitialized"
 			}
@@ -605,7 +725,14 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 			}
 		} else if dbErr != nil {
 			return renderErr(stderr, fmt.Errorf("%w: %v", engine.ErrUnsafeHomeDir, dbErr), *asJSON, *showWhy)
+		} else if *fix && isDryRun {
+			if lerr := checkLedgerDryRun(absHome, &checks, &overallStatus, &exitCode); lerr != nil {
+				return renderErr(stderr, lerr, *asJSON, *showWhy)
+			}
 		} else {
+			if err := ledger.VerifyFilesSafe(dbPath); err != nil {
+				return renderErr(stderr, err, *asJSON, *showWhy)
+			}
 			health, err := ledger.InspectReadOnly(dbPath)
 			if err != nil {
 				return renderErr(stderr, err, *asJSON, *showWhy)
@@ -615,7 +742,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 					Name:        "ledger-db",
 					Status:      "warn",
 					Detail:      fmt.Sprintf("%s verified read-only (journal=%s), but mode %04o is wider than 0600", ux.SanitizeSingleLine(dbPath), health.JournalMode, health.FileMode),
-					Remediation: fmt.Sprintf("chmod 0600 %q", ux.SanitizeSingleLine(dbPath)),
+					Remediation: "oathgate doctor --fix",
 				})
 				overallStatus = "degraded"
 				exitCode = ux.ExitGeneralErr
@@ -626,6 +753,17 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 					Detail: fmt.Sprintf("%s verified regular file mode %04o (journal=%s, read-only quick_check ok)", ux.SanitizeSingleLine(dbPath), health.FileMode, health.JournalMode),
 				})
 			}
+			schemaDetail := fmt.Sprintf("ledger schema %s (CNSA 2.0 SHA-512 worktree_id ready", health.SchemaVersion)
+			if health.HasContentDigestCol {
+				schemaDetail += ", content_digest column present)"
+			} else {
+				schemaDetail += "; content_digest migrates automatically on next open)"
+			}
+			checks = append(checks, doctorCheck{
+				Name:   "schema-version",
+				Status: "pass",
+				Detail: schemaDetail,
+			})
 		}
 	}
 
@@ -655,6 +793,208 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 	return exitCode
 }
 
+func inspectLocksDirSafety(locksDir string) error {
+	fi, err := os.Lstat(locksDir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %v", engine.ErrUnsafeHomeDir, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: %s is a symlink", ledger.ErrSymlinkRefused, locksDir)
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("%w: %s is not a directory", engine.ErrUnsafeHomeDir, locksDir)
+	}
+	if err := engine.VerifySafePathOwnershipAndWritable(locksDir, fi); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(locksDir)
+	if err != nil {
+		return err
+	}
+	// Inspect without unlinking persistent flock files (prevents flock-unlink inode races).
+	for _, e := range entries {
+		p := filepath.Join(locksDir, e.Name())
+		efi, lerr := os.Lstat(p)
+		if lerr != nil {
+			continue
+		}
+		if efi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: %s is a symlink", ledger.ErrSymlinkRefused, p)
+		}
+		if !efi.Mode().IsRegular() {
+			return fmt.Errorf("%w: %s is not a regular lock file", ledger.ErrUnsafeLedger, p)
+		}
+	}
+	return nil
+}
+
+func fixLedgerFilesInRoot(absHome string) error {
+	for _, name := range []string{"ledger.db", "ledger.db-wal", "ledger.db-shm"} {
+		p := filepath.Join(absHome, name)
+		fi, err := os.Lstat(p)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("%w: %v", ledger.ErrUnsafeLedger, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: %s", ledger.ErrSymlinkRefused, p)
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("%w: %s is not a regular file", ledger.ErrUnsafeLedger, p)
+		}
+		if runtime.GOOS != "windows" && fi.Mode().Perm()&0o077 != 0 {
+			if err := chmodFileInRoot(absHome, name, 0o600); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func checkLedgerDryRun(absHome string, checks *[]doctorCheck, overallStatus *string, exitCode *int) error {
+	dbPath := filepath.Join(absHome, "ledger.db")
+	if err := ledger.VerifyFilesSafe(dbPath); err != nil {
+		return err
+	}
+	health, err := ledger.InspectReadOnly(dbPath)
+	if err != nil {
+		return err
+	}
+
+	planned := false
+	for _, name := range []string{"ledger.db", "ledger.db-wal", "ledger.db-shm"} {
+		p := filepath.Join(absHome, name)
+		fi, err := os.Lstat(p)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("%w: %v", ledger.ErrUnsafeLedger, err)
+		}
+		if runtime.GOOS != "windows" && fi.Mode().Perm()&0o077 != 0 {
+			planned = true
+			*checks = append(*checks, doctorCheck{
+				Name:        "ledger-db",
+				Status:      "warn",
+				Detail:      fmt.Sprintf("dry-run: would tighten %s from %04o to 0600 (journal=%s)", ux.SanitizeSingleLine(p), fi.Mode().Perm(), health.JournalMode),
+				Remediation: "oathgate doctor --fix",
+			})
+			*overallStatus = "degraded"
+			*exitCode = ux.ExitGeneralErr
+		}
+	}
+	if !planned {
+		*checks = append(*checks, doctorCheck{
+			Name:   "ledger-db",
+			Status: "pass",
+			Detail: fmt.Sprintf("%s verified regular file mode %04o (journal=%s, read-only quick_check ok)", ux.SanitizeSingleLine(dbPath), health.FileMode, health.JournalMode),
+		})
+	}
+	schemaDetail := fmt.Sprintf("ledger schema %s (CNSA 2.0 SHA-512 worktree_id ready", health.SchemaVersion)
+	if health.HasContentDigestCol {
+		schemaDetail += ", content_digest column present)"
+	} else {
+		schemaDetail += "; content_digest migrates automatically on next open)"
+	}
+	*checks = append(*checks, doctorCheck{
+		Name:   "schema-version",
+		Status: "pass",
+		Detail: schemaDetail,
+	})
+	return nil
+}
+
+func cmdCompletion(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("completion", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	asJSON := fs.Bool("json", defaultJSONOutput(), "output JSON errors")
+	showWhy := fs.Bool("why", false, "show deep explanation on error")
+
+	shellArg, flagArgs := extractPositional(args)
+	if code, ok := parseOathgateFlags(fs, flagArgs, stdout, stderr, "Usage: oathgate completion <bash|zsh|fish>", "OATHGATE_COMPLETION_FLAGS", "oathgate completion zsh"); !ok {
+		return code
+	}
+	if shellArg != "" && fs.NArg() > 0 {
+		return renderUsage(stderr, "OATHGATE_COMPLETION_ARGS", fmt.Sprintf("unexpected extra argument %q", fs.Arg(0)), "oathgate completion <bash|zsh|fish>", *asJSON, *showWhy)
+	}
+	if shellArg == "" {
+		if fs.NArg() > 1 {
+			return renderUsage(stderr, "OATHGATE_COMPLETION_ARGS", fmt.Sprintf("unexpected extra argument %q", fs.Arg(1)), "oathgate completion <bash|zsh|fish>", *asJSON, *showWhy)
+		}
+		if fs.NArg() == 1 {
+			shellArg = fs.Arg(0)
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(shellArg)) {
+	case "bash":
+		_, _ = fmt.Fprint(stdout, `# bash completion for oathgate
+_oathgate() {
+    local cur prev
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    if [[ ${COMP_CWORD} -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "snap list diff rewind branch pin gc verify doctor completion version help" -- "${cur}") )
+        return 0
+    fi
+    case "${COMP_WORDS[1]}" in
+        completion)
+            COMPREPLY=( $(compgen -W "bash zsh fish" -- "${cur}") )
+            ;;
+        *)
+            COMPREPLY=( $(compgen -W "--home --dir --json --why --help" -- "${cur}") )
+            ;;
+    esac
+}
+complete -F _oathgate oathgate
+`)
+		return ux.ExitOK
+	case "zsh":
+		_, _ = fmt.Fprint(stdout, `#compdef oathgate
+_oathgate() {
+  local -a commands
+  commands=(
+    'snap:Take an O(1) CoW snapshot'
+    'list:List checkpoints for this worktree'
+    'diff:Show secret-redacted diff vs a checkpoint'
+    'rewind:Atomically roll back worktree'
+    'branch:Materialize a checkpoint into a parallel directory'
+    'pin:Exempt/unexempt a snapshot from FIFO GC'
+    'gc:Prune old unpinned checkpoints'
+    'verify:Verify CNSA 2.0 SHA-512 snapshot integrity'
+    'doctor:Verify CoW backend, store perms, and WAL DB'
+    'completion:Generate shell completions'
+    'version:Print version and build provenance'
+  )
+  _arguments '1:command:->cmds' '*::arg:->args'
+  case "$state" in
+    cmds) _describe 'command' commands ;;
+    args)
+      if [[ "${line[1]}" == "completion" ]]; then
+        compadd bash zsh fish
+      fi
+      ;;
+  esac
+}
+_oathgate "$@"
+`)
+		return ux.ExitOK
+	case "fish":
+		_, _ = fmt.Fprint(stdout, `# fish completion for oathgate
+complete -c oathgate -f
+complete -c oathgate -n "__fish_use_subcommand" -a "snap list diff rewind branch pin gc verify doctor completion version help"
+complete -c oathgate -n "__fish_seen_subcommand_from completion" -a "bash zsh fish"
+`)
+		return ux.ExitOK
+	default:
+		return renderUsage(stderr, "OATHGATE_COMPLETION_SHELL", fmt.Sprintf("unsupported or missing shell %q (expected bash, zsh, or fish)", shellArg), "oathgate completion zsh", *asJSON, *showWhy)
+	}
+}
+
 func extractPositional(args []string) (string, []string) {
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		return args[0], args[1:]
@@ -667,7 +1007,25 @@ func defaultJSONOutput() bool {
 }
 
 func resolveJSONFlag(args []string, fallback bool) bool {
-	return resolveBoolFlagDefault(args, "json", fallback)
+	val := fallback
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		switch {
+		case a == "--json" || a == "-json" || a == "--error-format=json" || a == "-error-format=json":
+			val = true
+		case strings.HasPrefix(a, "--json="):
+			if parsed, err := strconv.ParseBool(strings.TrimPrefix(a, "--json=")); err == nil {
+				val = parsed
+			}
+		case strings.HasPrefix(a, "-json="):
+			if parsed, err := strconv.ParseBool(strings.TrimPrefix(a, "-json=")); err == nil {
+				val = parsed
+			}
+		}
+	}
+	return val
 }
 
 func resolveBoolFlag(args []string, name string) bool {
@@ -699,6 +1057,10 @@ func resolveBoolFlagDefault(args []string, name string, fallback bool) bool {
 }
 
 func parseOathgateFlags(fs *flag.FlagSet, args []string, stdout, stderr io.Writer, usageHeader, errCode, remediationCmd string) (int, bool) {
+	var errFmt *string
+	if fs.Lookup("error-format") == nil {
+		errFmt = fs.String("error-format", "", "output/error format (text or json)")
+	}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			printSubcommandHelp(stdout, usageHeader, fs)
@@ -707,6 +1069,20 @@ func parseOathgateFlags(fs *flag.FlagSet, args []string, stdout, stderr io.Write
 		asJSON := resolveJSONFlag(args, defaultJSONOutput())
 		showWhy := resolveBoolFlag(args, "why")
 		return renderUsage(stderr, errCode, err.Error(), remediationCmd, asJSON, showWhy), false
+	}
+	if errFmt != nil && strings.TrimSpace(*errFmt) != "" {
+		v := strings.ToLower(strings.TrimSpace(*errFmt))
+		switch v {
+		case "json":
+			if f := fs.Lookup("json"); f != nil {
+				_ = f.Value.Set("true")
+			}
+		case "text":
+		default:
+			asJSON := resolveJSONFlag(args, defaultJSONOutput())
+			showWhy := resolveBoolFlag(args, "why")
+			return renderUsage(stderr, errCode, fmt.Sprintf("unsupported --error-format %q (want text or json)", *errFmt), remediationCmd, asJSON, showWhy), false
+		}
 	}
 	return ux.ExitOK, true
 }
@@ -802,6 +1178,11 @@ func renderErr(w io.Writer, err error, asJSON, showWhy bool) int {
 		ff.RemediationCmd = "oathgate doctor --json"
 		ff.WhyOneLiner = "Oathgate ledger.db failed read-only SQLite integrity or schema verification."
 		ff.ExitCode = ux.ExitGeneralErr
+	case errors.Is(err, engine.ErrSnapshotTampered):
+		ff.Code = "OATHGATE_SNAPSHOT_TAMPERED"
+		ff.RemediationCmd = "oathgate list && oathgate doctor --json"
+		ff.WhyOneLiner = "Snapshot tree content differs from the SHA-512 digest recorded at capture time."
+		ff.ExitCode = 3
 	}
 	return renderFF(w, ff, asJSON, showWhy)
 }

@@ -2,8 +2,21 @@
 
 > Instant Copy-on-Write time-travel checkpoints for coding agents (`bonjoski/oathgate`, Apache-2.0, Go 1.27+).
 
-- `oathgate snap [-m <label>] [--pin]`: O(1) APFS `clonefile(2)` / Linux `FICLONE` snapshot with SQLite WAL DAG metadata and automatic `tinmind` trace bookmarking.
-- `oathgate diff [<snap-id|latest>]`: Secret-redacted diff against a prior checkpoint.
-- `oathgate rewind [<snap-id|latest>] [--record-dead-end]`: Atomic rewind with mandatory `pre-rewind` safety snapshot, per-worktree `flock`, `.git/index.lock` guard, and `coppermind` `dead_end` bridge.
-- `oathgate branch <snap-id> <target-dir>` / `list` / `pin` / `gc` / `doctor [--strict] [--json]` / `version [--json]`.
-- Environment: `OATHGATE_HOME` (store override, default `~/.oathgate`), `OATHGATE_OUTPUT=json` (default JSON output/errors).
+## Commands
+- `oathgate snap [-m <label>] [--pin] [--trace-id <id>] [--dir <path>] [--home <dir>] [-q|--quiet] [--json]`: O(1) APFS `clonefile(2)` / Linux `FICLONE` snapshot with SHA-512 content digest, SQLite WAL DAG metadata, and automatic `tinmind` trace bookmarking.
+- `oathgate list [--limit 25] [--dir <path>] [--home <dir>] [--json]`: Read-only list of checkpoints for this worktree.
+- `oathgate diff [<snap-id|latest>] [--dir <path>] [--home <dir>] [--json]`: Read-only secret-redacted diff against a prior checkpoint.
+- `oathgate rewind [<snap-id|latest>] [--reason <text>] [--record-dead-end] [--no-safety-snap] [--dry-run|-n] [--dir <path>] [--home <dir>] [--json]`: Atomic rewind (mutates worktree) with mandatory `pre-rewind` safety snapshot, per-worktree `flock`, `.git/index.lock` guard, and `coppermind` `dead_end` bridge.
+- `oathgate branch <snap-id> <target-dir> [--home <dir>] [--json]`: Materialize a checkpoint into a new parallel directory.
+- `oathgate pin <snap-id> [--unpin] [--home <dir>] [--json]`: Exempt/unexempt a snapshot from FIFO GC.
+- `oathgate gc [--max-snaps 25] [--max-hours 72] [--dry-run|-n] [--home <dir>] [--json]`: Prune expired/excess unpinned checkpoints.
+- `oathgate verify [<snap-id|latest>] [--dir <path>] [--home <dir>] [--json]`: Read-only CNSA 2.0 SHA-512 integrity verification (exits `3` on tamper).
+- `oathgate doctor [--fix [--dry-run|-n]] [--strict] [--home <dir>] [--json]`: Inspect CoW backend, `0700`/`0600` perms, WAL integrity, and v0.2.2 schema readiness (`--fix` safely tightens permissions via `O_NOFOLLOW`).
+- `oathgate completion <bash|zsh|fish>`: Generate shell completion scripts.
+- `oathgate version [--json]`: Print version and VCS/Go provenance.
+
+## Autonomous Agent Boundaries & Exit Codes
+- Safe autonomous read-only commands: `list`, `diff`, `verify`, `doctor` (without `--fix`), `gc --dry-run`, `rewind --dry-run`, `version`, `completion`.
+- Require explicit confirmation before mutating worktrees/stores: `rewind`, `branch`, `gc` (without `--dry-run`), `doctor --fix`.
+- Environment: `OATHGATE_HOME` (store override, default `~/.oathgate`), `OATHGATE_OUTPUT=json` (default JSON output/errors; also `--error-format=json`).
+- Exit codes: `0` ok | `1` runtime / degraded doctor | `2` usage | `3` snapshot integrity tamper (`verify`) | `10` policy refusal | `11` snapshot not found | `126` unsafe store / symlink refused.

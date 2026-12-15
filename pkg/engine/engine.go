@@ -29,10 +29,11 @@ const (
 )
 
 var (
-	ErrUnsafeHomeDir = errors.New("oathgate security violation: unsafe home/store directory")
-	ErrActiveGitLock = errors.New("oathgate safety guard: active .git/index.lock detected; refusing rewind to avoid git index corruption")
-	ErrTargetExists  = errors.New("branch target directory already exists")
-	ErrNoSnapshots   = errors.New("no snapshots found for this worktree")
+	ErrUnsafeHomeDir    = errors.New("oathgate security violation: unsafe home/store directory")
+	ErrActiveGitLock    = errors.New("oathgate safety guard: active .git/index.lock detected; refusing rewind to avoid git index corruption")
+	ErrTargetExists     = errors.New("branch target directory already exists")
+	ErrNoSnapshots      = errors.New("no snapshots found for this worktree")
+	ErrSnapshotTampered = errors.New("oathgate integrity violation: snapshot SHA-512 digest mismatch")
 )
 
 // DefaultHomeDir returns OATHGATE_HOME if set, else ~/.oathgate.
@@ -192,6 +193,12 @@ func (e *Engine) snapLocked(ctx context.Context, realWT, repoHash, wtID, trigger
 	}
 	durMs := time.Since(start).Milliseconds()
 
+	digest, _, err := computeSnapshotDigest(dstDir)
+	if err != nil {
+		_ = os.RemoveAll(dstDir)
+		return nil, fmt.Errorf("compute snapshot digest: %w", err)
+	}
+
 	parentID := ""
 	if latest != nil {
 		parentID = latest.ID
@@ -215,6 +222,7 @@ func (e *Engine) snapLocked(ctx context.Context, realWT, repoHash, wtID, trigger
 		TinmindID:     tmID,
 		TinmindSeq:    opts.TinmindSeq,
 		Fingerprint:   fp,
+		ContentDigest: digest,
 		StoreRel:      relDir,
 		CreatedAt:     time.Now().UTC(),
 	}
@@ -342,17 +350,20 @@ type RewindOptions struct {
 	Reason        string
 	RecordDeadEnd bool
 	NoSafetySnap  bool // Default false: ALWAYS takes an automatic pre-rewind safety snapshot!
+	DryRun        bool
 }
 
-// RewindResult summarizes a completed atomic rewind.
+// RewindResult summarizes a completed atomic rewind (or planned --dry-run rewind).
 type RewindResult struct {
-	RestoredSnapID    string `json:"restored_snap_id"`
-	SafetySnapID      string `json:"safety_snap_id,omitempty"`
-	Worktree          string `json:"worktree"`
-	Backend           string `json:"backend"`
-	DeadEndRecorded   bool   `json:"dead_end_recorded,omitempty"`
-	DeadEndPayload    string `json:"dead_end_payload,omitempty"`
-	TinmindBookmarkID string `json:"tinmind_trace_id,omitempty"`
+	RestoredSnapID    string       `json:"restored_snap_id"`
+	SafetySnapID      string       `json:"safety_snap_id,omitempty"`
+	Worktree          string       `json:"worktree"`
+	Backend           string       `json:"backend"`
+	DryRun            bool         `json:"dry_run,omitempty"`
+	PlannedDiff       *DiffSummary `json:"planned_diff,omitempty"`
+	DeadEndRecorded   bool         `json:"dead_end_recorded,omitempty"`
+	DeadEndPayload    string       `json:"dead_end_payload,omitempty"`
+	TinmindBookmarkID string       `json:"tinmind_trace_id,omitempty"`
 }
 
 // Rewind restores worktree atomically to snapID under a per-worktree flock, after verifying
@@ -374,6 +385,21 @@ func (e *Engine) Rewind(ctx context.Context, worktree, snapID string, opts Rewin
 	// Refuse fail-closed if git is actively mutating the index.
 	if _, err := os.Lstat(filepath.Join(realWT, ".git", "index.lock")); err == nil {
 		return nil, ErrActiveGitLock
+	}
+
+	if opts.DryRun {
+		planned, err := e.Diff(ctx, realWT, snap.ID)
+		if err != nil {
+			return nil, err
+		}
+		return &RewindResult{
+			RestoredSnapID:    snap.ID,
+			Worktree:          realWT,
+			Backend:           e.cloner.BackendName(),
+			DryRun:            true,
+			PlannedDiff:       planned,
+			TinmindBookmarkID: snap.TinmindID,
+		}, nil
 	}
 
 	unlock, err := e.lockWorktree(wtID)
@@ -470,13 +496,16 @@ func (e *Engine) Branch(ctx context.Context, snapID, targetDir string) (*ledger.
 type GCOptions struct {
 	MaxSnapsPerWorktree int
 	MaxAge              time.Duration
+	DryRun              bool
 }
 
 // GCReport summarizes pruned snapshots.
 type GCReport struct {
-	Removed int `json:"removed"`
-	Kept    int `json:"kept"`
-	Pinned  int `json:"pinned"`
+	DryRun      bool     `json:"dry_run,omitempty"`
+	Removed     int      `json:"removed"`
+	WouldRemove []string `json:"would_remove,omitempty"`
+	Kept        int      `json:"kept"`
+	Pinned      int      `json:"pinned"`
 }
 
 // GC prunes oldest unpinned snapshots exceeding MaxSnapsPerWorktree or MaxAge.
@@ -495,7 +524,7 @@ func (e *Engine) GC(ctx context.Context, opts GCOptions) (*GCReport, error) {
 
 	cutoff := time.Now().UTC().Add(-opts.MaxAge)
 	countsByWT := make(map[string]int)
-	rep := &GCReport{}
+	rep := &GCReport{DryRun: opts.DryRun}
 
 	for _, snap := range all {
 		if snap.Pinned {
@@ -508,15 +537,76 @@ func (e *Engine) GC(ctx context.Context, opts GCOptions) (*GCReport, error) {
 		overCap := countsByWT[snap.WorktreeID] > opts.MaxSnapsPerWorktree
 
 		if expired || overCap {
-			if p, perr := e.safeSnapPath(&snap); perr == nil {
-				_ = os.RemoveAll(p)
+			if opts.DryRun {
+				rep.WouldRemove = append(rep.WouldRemove, snap.ID)
+			} else {
+				if p, perr := e.safeSnapPath(&snap); perr == nil {
+					_ = os.RemoveAll(p)
+				}
+				_ = e.ledger.Delete(ctx, snap.ID)
 			}
-			_ = e.ledger.Delete(ctx, snap.ID)
 			rep.Removed++
 		} else {
 			rep.Kept++
 		}
 	}
+	return rep, nil
+}
+
+// VerifyReport describes CNSA 2.0 SHA-512 integrity verification of a stored snapshot.
+type VerifyReport struct {
+	SnapID         string `json:"snap_id"`
+	Verified       bool   `json:"verified"`
+	ExpectedDigest string `json:"expected_digest,omitempty"`
+	ActualDigest   string `json:"actual_digest"`
+	FileCount      int    `json:"file_count"`
+	LegacyNoDigest bool   `json:"legacy_no_digest,omitempty"`
+}
+
+// Verify checks the SHA-512 content digest of snapID (or "latest" for worktree) against the ledger.
+func (e *Engine) Verify(ctx context.Context, worktree, snapID string) (*VerifyReport, error) {
+	var snap *ledger.Snapshot
+	trimmed := strings.TrimSpace(snapID)
+	if trimmed == "" || trimmed == "latest" {
+		_, _, wtID, err := resolveWorktreeIdentity(worktree)
+		if err != nil {
+			return nil, err
+		}
+		snap, err = e.resolveSnapForWorktree(ctx, wtID, trimmed)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		var err error
+		snap, err = e.ledger.Get(ctx, trimmed)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	snapPath, err := e.safeSnapPath(snap)
+	if err != nil {
+		return nil, err
+	}
+	actual, count, err := computeSnapshotDigest(snapPath)
+	if err != nil {
+		return nil, err
+	}
+	rep := &VerifyReport{
+		SnapID:         snap.ID,
+		ExpectedDigest: snap.ContentDigest,
+		ActualDigest:   actual,
+		FileCount:      count,
+	}
+	if snap.ContentDigest == "" {
+		rep.Verified = true
+		rep.LegacyNoDigest = true
+		return rep, nil
+	}
+	if actual != snap.ContentDigest {
+		return rep, fmt.Errorf("%w: snapshot %s expected %s, got %s", ErrSnapshotTampered, snap.ID, snap.ContentDigest, actual)
+	}
+	rep.Verified = true
 	return rep, nil
 }
 
@@ -664,6 +754,114 @@ func readGitHead(dir string) (headSHA, branch string) {
 		return headSHA, branch
 	}
 	return headStr, "detached"
+}
+
+func computeSnapshotDigest(snapDir string) (string, int, error) {
+	root, err := os.OpenRoot(snapDir)
+	if err != nil {
+		return "", 0, err
+	}
+	defer func() { _ = root.Close() }()
+
+	type entryDigest struct {
+		rel  string
+		line string
+	}
+	var records []entryDigest
+	fileCount := 0
+	totalEntries := 0
+
+	var walk func(relDir string, depth int) error
+	walk = func(relDir string, depth int) error {
+		if depth > cloner.DefaultMaxDepth {
+			return fmt.Errorf("%w (depth %d > %d at %q)", cloner.ErrMaxDepthExceeded, depth, cloner.DefaultMaxDepth, relDir)
+		}
+		openName := "."
+		if relDir != "" {
+			openName = relDir
+		}
+		dirFile, err := root.Open(openName)
+		if err != nil {
+			return err
+		}
+		entries, rerr := dirFile.ReadDir(-1)
+		_ = dirFile.Close()
+		if rerr != nil {
+			return rerr
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+		for _, entry := range entries {
+			name := entry.Name()
+			if relDir == "" && (name == ".oathgate" || name == ".oathgate.lock") {
+				continue
+			}
+			totalEntries++
+			if totalEntries > cloner.DefaultMaxEntries {
+				return fmt.Errorf("%w (%d > %d)", cloner.ErrMaxEntriesExceeded, totalEntries, cloner.DefaultMaxEntries)
+			}
+			rel := name
+			if relDir != "" {
+				rel = relDir + "/" + name
+			}
+			fi, err := root.Lstat(rel)
+			if err != nil {
+				return err
+			}
+			if fi.Mode()&os.ModeSymlink != 0 {
+				target, err := root.Readlink(rel)
+				if err != nil {
+					return err
+				}
+				linkSum := sha512.Sum512([]byte("symlink:" + target))
+				records = append(records, entryDigest{
+					rel:  rel,
+					line: fmt.Sprintf("L\x00%s\x00%s\n", rel, hex.EncodeToString(linkSum[:])),
+				})
+				fileCount++
+				continue
+			}
+			if fi.IsDir() {
+				records = append(records, entryDigest{
+					rel:  rel,
+					line: fmt.Sprintf("D\x00%s\n", rel),
+				})
+				if err := walk(rel, depth+1); err != nil {
+					return err
+				}
+				continue
+			}
+			if !fi.Mode().IsRegular() {
+				return fmt.Errorf("%w: non-regular entry %q", cloner.ErrSpecialFileBlocked, rel)
+			}
+			f, err := root.Open(rel)
+			if err != nil {
+				return err
+			}
+			fh := sha512.New()
+			n, cerr := io.Copy(fh, f)
+			_ = f.Close()
+			if cerr != nil {
+				return cerr
+			}
+			records = append(records, entryDigest{
+				rel:  rel,
+				line: fmt.Sprintf("F\x00%s\x00%d\x00%s\n", rel, n, hex.EncodeToString(fh.Sum(nil))),
+			})
+			fileCount++
+		}
+		return nil
+	}
+
+	if err := walk("", 0); err != nil {
+		return "", 0, err
+	}
+	sort.Slice(records, func(i, j int) bool { return records[i].rel < records[j].rel })
+
+	treeHash := sha512.New()
+	for _, r := range records {
+		_, _ = io.WriteString(treeHash, r.line)
+	}
+	return "sha512:" + hex.EncodeToString(treeHash.Sum(nil)), fileCount, nil
 }
 
 func computeQuickFingerprint(dir, gitHead string) string {

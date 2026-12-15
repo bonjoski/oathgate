@@ -88,7 +88,7 @@ func TestCLI_FullLifecycleWithTinmindBookmark(t *testing.T) {
 }
 
 func TestCLI_HelpStdoutUnknownFlagsAndEnvJSON(t *testing.T) {
-	subcommands := []string{"snap", "list", "diff", "rewind", "branch", "pin", "gc", "doctor", "version"}
+	subcommands := []string{"snap", "list", "diff", "rewind", "branch", "pin", "gc", "verify", "doctor", "completion", "version"}
 	for _, sub := range subcommands {
 		var stdout, stderr bytes.Buffer
 		code := run([]string{sub, "--help"}, &stdout, &stderr)
@@ -285,5 +285,203 @@ func TestCLI_DoctorReadOnlyAndFailClosed(t *testing.T) {
 	code := run([]string{"branch", "-", "og-20261211-12345678", "--home", branchHome}, &stdout, &stderr)
 	if code != ux.ExitPolicyDeny {
 		t.Fatalf("expected ExitPolicyDeny for invalid snap ID '-', got %d (out=%q err=%q)", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestCLI_VerifyTamperDryRunDoctorFixAndCompletion(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "oathgate-home")
+	wt := t.TempDir()
+	targetFile := filepath.Join(wt, "app.txt")
+	if err := os.WriteFile(targetFile, []byte("clean-v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+
+	// 1. snap -q outputs bare snap ID.
+	code := run([]string{"snap", "-m", "v1", "-q", "--dir", wt, "--home", home}, &stdout, &stderr)
+	if code != ux.ExitOK {
+		t.Fatalf("snap -q exit=%d err=%q", code, stderr.String())
+	}
+	snap1 := strings.TrimSpace(stdout.String())
+	if !strings.HasPrefix(snap1, "og-") || strings.Contains(snap1, " ") {
+		t.Fatalf("snap -q output = %q, want bare og-... ID", stdout.String())
+	}
+
+	// 2. Second snap so GC & verify both have concrete targets.
+	_ = os.WriteFile(targetFile, []byte("clean-v2\n"), 0o600)
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"snap", "-m", "v2", "-q", "--dir", wt, "--home", home}, &stdout, &stderr)
+	if code != ux.ExitOK {
+		t.Fatalf("snap2 exit=%d err=%q", code, stderr.String())
+	}
+	snap2 := strings.TrimSpace(stdout.String())
+
+	// 3. Verify latest passes cleanly.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"verify", "latest", "--dir", wt, "--home", home, "--json"}, &stdout, &stderr); code != ux.ExitOK {
+		t.Fatalf("verify latest exit=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+	var vrep engine.VerifyReport
+	if err := json.Unmarshal(stdout.Bytes(), &vrep); err != nil {
+		t.Fatalf("verify json: %v", err)
+	}
+	if !vrep.Verified || !strings.HasPrefix(vrep.ActualDigest, "sha512:") {
+		t.Fatalf("unexpected verify report: %+v", vrep)
+	}
+
+	// 4. Rewind --dry-run does not mutate worktree or create safety snap.
+	_ = os.WriteFile(targetFile, []byte("dirty-v3\n"), 0o600)
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"rewind", snap1, "--dry-run", "--dir", wt, "--home", home, "--json"}, &stdout, &stderr); code != ux.ExitOK {
+		t.Fatalf("rewind --dry-run exit=%d err=%q", code, stderr.String())
+	}
+	var rwRes engine.RewindResult
+	if err := json.Unmarshal(stdout.Bytes(), &rwRes); err != nil || !rwRes.DryRun || rwRes.PlannedDiff == nil {
+		t.Fatalf("rewind --dry-run json invalid: err=%v out=%q", err, stdout.String())
+	}
+	if body, _ := os.ReadFile(targetFile); string(body) != "dirty-v3\n" {
+		t.Fatalf("rewind --dry-run mutated worktree: %q", string(body))
+	}
+
+	// 5. GC --dry-run reports would_remove without deleting snapshots.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"gc", "--max-snaps", "1", "--dry-run", "--home", home, "--json"}, &stdout, &stderr); code != ux.ExitOK {
+		t.Fatalf("gc --dry-run exit=%d err=%q", code, stderr.String())
+	}
+	var gcRep engine.GCReport
+	if err := json.Unmarshal(stdout.Bytes(), &gcRep); err != nil || !gcRep.DryRun || gcRep.Removed != 1 || len(gcRep.WouldRemove) != 1 {
+		t.Fatalf("gc --dry-run invalid: err=%v rep=%+v", err, gcRep)
+	}
+	// Verify snap1 still exists and verifies cleanly after gc --dry-run.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"verify", snap1, "--home", home}, &stdout, &stderr); code != ux.ExitOK {
+		t.Fatalf("gc --dry-run deleted %s: exit=%d err=%q", snap1, code, stderr.String())
+	}
+
+	// 6. Tamper stored snapshot and verify fails closed with exit 3.
+	matches, _ := filepath.Glob(filepath.Join(home, "snapshots", "*", "*", snap2, "app.txt"))
+	if len(matches) != 1 {
+		t.Fatalf("expected 1 stored snapshot file for %s, got %v", snap2, matches)
+	}
+	if err := os.WriteFile(matches[0], []byte("tampered!\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"verify", snap2, "--home", home, "--json"}, &stdout, &stderr)
+	if code != 3 || stdout.Len() != 0 {
+		t.Fatalf("expected exit 3 + empty stdout on tampered snapshot, got code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+	var ff ux.FixForwardError
+	if err := json.Unmarshal(stderr.Bytes(), &ff); err != nil || ff.Code != "OATHGATE_SNAPSHOT_TAMPERED" {
+		t.Fatalf("unexpected tamper error json: err=%v body=%q", err, stderr.String())
+	}
+
+	// 7. doctor --fix --dry-run reports without mutating; doctor --fix tightens perms and preserves locks.
+	_ = os.Chmod(home, 0o755)
+	_ = os.Chmod(filepath.Join(home, "ledger.db"), 0o644)
+	lockPath := filepath.Join(home, "locks", "keep-me.lock")
+	_ = os.WriteFile(lockPath, []byte{}, 0o600)
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"doctor", "--fix", "--dry-run", "--home", home, "--json"}, &stdout, &stderr); code == ux.ExitOK {
+		t.Fatalf("expected non-zero on degraded dry-run, got 0")
+	}
+	if fi, _ := os.Lstat(home); fi.Mode().Perm() != 0o755 {
+		t.Fatalf("doctor --fix --dry-run mutated home perms: %04o", fi.Mode().Perm())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"doctor", "--fix", "--home", home, "--json"}, &stdout, &stderr); code != ux.ExitOK {
+		t.Fatalf("doctor --fix exit=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+	if fi, _ := os.Lstat(home); fi.Mode().Perm() != 0o700 {
+		t.Fatalf("home perms = %04o, want 0700", fi.Mode().Perm())
+	}
+	if fi, _ := os.Lstat(filepath.Join(home, "ledger.db")); fi.Mode().Perm() != 0o600 {
+		t.Fatalf("ledger.db perms = %04o, want 0600", fi.Mode().Perm())
+	}
+	if _, err := os.Lstat(lockPath); err != nil {
+		t.Fatalf("doctor --fix must preserve persistent lock files: %v", err)
+	}
+
+	// Symlink inside locks/ fails closed even under --fix.
+	symTarget := filepath.Join(t.TempDir(), "outside")
+	_ = os.WriteFile(symTarget, []byte("x"), 0o600)
+	_ = os.Symlink(symTarget, filepath.Join(home, "locks", "evil.lock"))
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"doctor", "--fix", "--home", home, "--json"}, &stdout, &stderr); code != ux.ExitSecurityErr {
+		t.Fatalf("expected ExitSecurityErr for symlink in locks/, got %d (err=%q)", code, stderr.String())
+	}
+
+	// 8. --error-format=json emits FixForwardError JSON on stderr.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"--nope", "--error-format=json"}, &stdout, &stderr); code != ux.ExitUsageErr {
+		t.Fatalf("expected ExitUsageErr, got %d", code)
+	}
+	if err := json.Unmarshal(stderr.Bytes(), &ff); err != nil || ff.Code != "OATHGATE_UNKNOWN_FLAG" {
+		t.Fatalf("--error-format=json failed: err=%v body=%q", err, stderr.String())
+	}
+
+	// 9. Completion valid & invalid.
+	for _, sh := range []string{"bash", "zsh", "fish"} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := run([]string{"completion", sh}, &stdout, &stderr); code != ux.ExitOK || !strings.Contains(stdout.String(), "oathgate") {
+			t.Fatalf("completion %s failed: code=%d out=%q err=%q", sh, code, stdout.String(), stderr.String())
+		}
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"completion", "powershell"}, &stdout, &stderr); code != ux.ExitUsageErr {
+		t.Fatalf("completion powershell exit=%d, want ExitUsageErr", code)
+	}
+
+	// 10. .git/config inside snapshot is verified & tampering triggers exit 3.
+	gitHome := filepath.Join(t.TempDir(), "git-home")
+	gitWT := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(gitWT, ".git"), 0o700)
+	_ = os.WriteFile(filepath.Join(gitWT, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(gitWT, ".git", "config"), []byte("[core]\n\tbare = false\n"), 0o600)
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"snap", "-m", "with-git", "-q", "--dir", gitWT, "--home", gitHome}, &stdout, &stderr); code != ux.ExitOK {
+		t.Fatalf("snap with .git failed: code=%d err=%q", code, stderr.String())
+	}
+	gitSnapID := strings.TrimSpace(stdout.String())
+	gitCfgMatches, _ := filepath.Glob(filepath.Join(gitHome, "snapshots", "*", "*", gitSnapID, ".git", "config"))
+	if len(gitCfgMatches) != 1 {
+		t.Fatalf("expected 1 stored .git/config, got %v", gitCfgMatches)
+	}
+	_ = os.WriteFile(gitCfgMatches[0], []byte("[core]\n\tfsmonitor = evil\n"), 0o600)
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"verify", gitSnapID, "--home", gitHome, "--json"}, &stdout, &stderr); code != 3 {
+		t.Fatalf("expected exit 3 on tampered .git/config, got %d (out=%q err=%q)", code, stdout.String(), stderr.String())
+	}
+
+	// 11. doctor --fix --dry-run still fails closed (ExitSecurityErr 126) on 0777 store dir,
+	//     and subcommands accept --error-format=json cleanly.
+	worldHome := t.TempDir()
+	_ = os.Chmod(worldHome, 0o777)
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"doctor", "--fix", "--dry-run", "--home", worldHome, "--error-format=json"}, &stdout, &stderr); code != ux.ExitSecurityErr {
+		t.Fatalf("expected ExitSecurityErr 126 on 0777 store under --fix --dry-run, got %d (out=%q err=%q)", code, stdout.String(), stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"doctor", "--home", home, "--error-format=json"}, &stdout, &stderr); code == ux.ExitUsageErr {
+		t.Fatalf("doctor --error-format=json should not exit 2 as unknown flag: err=%q", stderr.String())
 	}
 }

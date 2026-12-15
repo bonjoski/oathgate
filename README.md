@@ -54,12 +54,20 @@ go install github.com/bonjoski/oathgate/cmd/oathgate@latest
 ```bash
 # Take an O(1) CoW checkpoint before letting an agent refactor
 oathgate snap -m "before auth refactor"
+# ✓ oathgate: snapshot og-20261214-a1b2c3d4 (apfs_clonefile, 6ms, 412 entries)
+
+# Capture bare snapshot ID for scripts (-q/--quiet)
+SNAP_ID=$(oathgate snap -m "baseline" -q)
 
 # Inspect what changed (secrets in .env / logs are scrubbed automatically)
 oathgate diff latest
 
-# Roll back cleanly — Oathgate takes an automatic pre-rewind safety snap first
+# Preview rewind without modifying files, then roll back cleanly
+oathgate rewind latest --dry-run
 oathgate rewind latest
+
+# Verify stored snapshot SHA-512 integrity (exits 3 on tampering)
+oathgate verify latest --json
 ```
 
 ### 2. Rewind a Failed Agent Approach & Teach `coppermind`
@@ -76,12 +84,15 @@ oathgate rewind og-20261127-a1b2c3d4 \
 oathgate branch og-20261127-a1b2c3d4 ../repo-try-b
 ```
 
-### 4. Pin Milestones & Run Garbage Collection
+### 4. Pin Milestones, Dry-Run GC & Harden Store Permissions
 
 ```bash
 oathgate pin og-20261127-a1b2c3d4
+oathgate gc --max-snaps 25 --max-hours 72 --dry-run
 oathgate gc --max-snaps 25 --max-hours 72
-oathgate doctor
+oathgate doctor --fix --dry-run
+oathgate doctor --fix
+oathgate completion zsh > "${fpath[1]}/_oathgate"
 ```
 
 See [docs/use-cases/01-agent-time-travel-and-rewind.md](docs/use-cases/01-agent-time-travel-and-rewind.md) for the complete `tinmind` + `oathgate` + `coppermind` workflow.
@@ -97,6 +108,14 @@ See [docs/use-cases/01-agent-time-travel-and-rewind.md](docs/use-cases/01-agent-
 | **Path & Privilege Safety** | `CLONE_NOFOLLOW`, escaping-symlink & FIFO/socket/device refusal, strict `og-YYYYMMDD-<8-hex>` IDs, `setuid`/`setgid`/`sticky` stripped |
 | **Rewind Safety** | Automatic `pre_rewind` safety snapshot before every rewind + fail-closed `.git/index.lock` guard |
 | **Secret Redaction** | All `diff` previews and `--record-dead-end` Coppermind payloads scrubbed via `tinmind/pkg/redact` |
+
+---
+
+## Threat Model & Non-Goals
+
+- **Threat Model Covered:** Local agent accidents (`rm -rf`, bad refactors), untrusted worktree symlink/FIFO/setuid traps inside agent-edited trees (`CLONE_NOFOLLOW`, `os.OpenRoot`, escaping-symlink refusal, `setuid`/`setgid`/`sticky` stripping), offline store tampering (`verify` CNSA 2.0 `SHA-512` tree digest check exiting `3`), and accidental store exposure (`0700` dir / `0600` WAL DB enforced by `O_NOFOLLOW` `doctor --fix`).
+- **Explicit Non-Goals:** `oathgate` is **not** a distributed backup service, remote artifact server, kernel sandbox, or replacement for `git` commits/signing. Always commit reviewed work via `git commit -S`.
+- **Canonical Exit Codes:** `0` ok / `--help` | `1` runtime / degraded `doctor` | `2` invalid CLI usage | `3` snapshot integrity tamper (`verify`) | `10` policy refusal (`.git/index.lock` active, invalid snap ID, tree bounds exceeded) | `11` snapshot not found | `126` unsafe store / symlink refused.
 
 ---
 

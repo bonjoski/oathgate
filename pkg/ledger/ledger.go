@@ -32,6 +32,8 @@ var (
 type HealthReport struct {
 	JournalMode         string
 	SnapshotTableExists bool
+	HasContentDigestCol bool
+	SchemaVersion       string
 	FileMode            os.FileMode
 }
 
@@ -120,9 +122,20 @@ func InspectReadOnly(dbPath string) (*HealthReport, error) {
 		return nil, fmt.Errorf("%w: missing required snapshots table in %q", ErrCorruptLedger, absPath)
 	}
 
+	hasDigestCol, err := tableHasColumn(db, "snapshots", "content_digest")
+	if err != nil {
+		return nil, fmt.Errorf("%w: column check: %v", ErrCorruptLedger, err)
+	}
+	schemaVer := "v0.2.0"
+	if hasDigestCol {
+		schemaVer = "v0.2.2"
+	}
+
 	return &HealthReport{
 		JournalMode:         strings.ToLower(strings.TrimSpace(journalMode)),
 		SnapshotTableExists: true,
+		HasContentDigestCol: hasDigestCol,
+		SchemaVersion:       schemaVer,
 		FileMode:            fi.Mode().Perm(),
 	}, nil
 }
@@ -146,6 +159,7 @@ type Snapshot struct {
 	TinmindID     string    `json:"tinmind_trace_id,omitempty"`
 	TinmindSeq    uint64    `json:"tinmind_seq,omitempty"`
 	Fingerprint   string    `json:"fingerprint,omitempty"`
+	ContentDigest string    `json:"content_digest,omitempty"`
 	StoreRel      string    `json:"store_rel"`
 	CreatedAt     time.Time `json:"created_at"`
 }
@@ -228,6 +242,7 @@ CREATE TABLE IF NOT EXISTS snapshots (
 	tinmind_trace_id TEXT NOT NULL DEFAULT '',
 	tinmind_seq INTEGER NOT NULL DEFAULT 0,
 	fingerprint TEXT NOT NULL DEFAULT '',
+	content_digest TEXT NOT NULL DEFAULT '',
 	store_rel TEXT NOT NULL,
 	created_at TEXT NOT NULL
 );
@@ -237,7 +252,46 @@ CREATE INDEX IF NOT EXISTS idx_snapshots_created ON snapshots(created_at DESC);
 	if _, err := db.Exec(ddl); err != nil {
 		return err
 	}
+	if _, err := db.Exec(`BEGIN IMMEDIATE`); err != nil {
+		return err
+	}
+	hasDigest, err := tableHasColumn(db, "snapshots", "content_digest")
+	if err != nil {
+		_, _ = db.Exec(`ROLLBACK`)
+		return err
+	}
+	if !hasDigest {
+		if _, err := db.Exec(`ALTER TABLE snapshots ADD COLUMN content_digest TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
+			_, _ = db.Exec(`ROLLBACK`)
+			return err
+		}
+	}
+	if _, err := db.Exec(`COMMIT`); err != nil {
+		_, _ = db.Exec(`ROLLBACK`)
+		return err
+	}
 	return migrateSHA512WorktreeIDs(db)
+}
+
+func tableHasColumn(db *sql.DB, table, col string) (bool, error) {
+	rows, err := db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if name == col {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 // migrateSHA512WorktreeIDs idempotently migrates legacy v0.1.0 worktree_id/repo_hash
@@ -306,11 +360,11 @@ func (s *Store) Insert(ctx context.Context, snap Snapshot) error {
 INSERT INTO snapshots (
 	id, parent_id, repo_hash, repo_root, worktree_id, label, trigger,
 	git_head, git_branch, cow_backend, duration_ms, entries_cloned, bytes_logical,
-	pinned, tinmind_trace_id, tinmind_seq, fingerprint, store_rel, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	pinned, tinmind_trace_id, tinmind_seq, fingerprint, content_digest, store_rel, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		snap.ID, snap.ParentID, snap.RepoHash, snap.RepoRoot, snap.WorktreeID, snap.Label, snap.Trigger,
 		snap.GitHead, snap.GitBranch, snap.CoWBackend, snap.DurationMs, snap.EntriesCloned, snap.BytesLogical,
-		pinnedInt, snap.TinmindID, snap.TinmindSeq, snap.Fingerprint, snap.StoreRel, snap.CreatedAt.UTC().Format(time.RFC3339Nano),
+		pinnedInt, snap.TinmindID, snap.TinmindSeq, snap.Fingerprint, snap.ContentDigest, snap.StoreRel, snap.CreatedAt.UTC().Format(time.RFC3339Nano),
 	)
 	return err
 }
@@ -399,7 +453,7 @@ func (s *Store) Delete(ctx context.Context, snapID string) error {
 const selectCols = `SELECT
 	id, parent_id, repo_hash, repo_root, worktree_id, label, trigger,
 	git_head, git_branch, cow_backend, duration_ms, entries_cloned, bytes_logical,
-	pinned, tinmind_trace_id, tinmind_seq, fingerprint, store_rel, created_at
+	pinned, tinmind_trace_id, tinmind_seq, fingerprint, content_digest, store_rel, created_at
 FROM snapshots`
 
 type scanner interface {
@@ -414,7 +468,7 @@ func scanSnap(sc scanner) (Snapshot, error) {
 		&snap.ID, &snap.ParentID, &snap.RepoHash, &snap.RepoRoot, &snap.WorktreeID,
 		&snap.Label, &snap.Trigger, &snap.GitHead, &snap.GitBranch, &snap.CoWBackend,
 		&snap.DurationMs, &snap.EntriesCloned, &snap.BytesLogical, &pinnedInt,
-		&snap.TinmindID, &snap.TinmindSeq, &snap.Fingerprint, &snap.StoreRel, &createdStr,
+		&snap.TinmindID, &snap.TinmindSeq, &snap.Fingerprint, &snap.ContentDigest, &snap.StoreRel, &createdStr,
 	)
 	if err != nil {
 		return Snapshot{}, err
