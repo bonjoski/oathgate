@@ -1,0 +1,9 @@
+controls:
+  - match: chmodFileInRoot
+    badge: fs_confinement
+  - match: fixLedgerFilesInRoot
+    badge: fs_confinement
+  - match: buildRedactedDeadEndPayload
+    badge: secret_redaction
+  - match: redactedPreview
+    badge: secret_redaction
