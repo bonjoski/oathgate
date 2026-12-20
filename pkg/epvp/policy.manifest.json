@@ -4,7 +4,7 @@
   "epvp_version": "1.0",
   "tool": "oathgate",
   "display_name": "Oathgate Copy-on-Write Time-Travel Checkpoints",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Instant local Copy-on-Write worktree snapshots, secret-redacted diffs, and reversible rewind with os.OpenRoot and SHA-512 verification.",
   "category": "isolation_runtime",
   "documentation_url": "https://github.com/bonjoski/oathgate/blob/main/README.md",

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -117,8 +118,10 @@ func TestCLI_StartupPolicyFailClosedAndEnforcement(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(snapStoreDir, "secret.pem")); !os.IsNotExist(err) {
 			t.Fatalf("secret.pem should be excluded from snapshot store, stat err=%v", err)
 		}
-		if _, err := os.Stat(filepath.Join(snapStoreDir, "SECRET.PEM")); !os.IsNotExist(err) {
-			t.Fatalf("SECRET.PEM should be excluded from snapshot store on macOS/Windows, stat err=%v", err)
+		if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+			if _, err := os.Stat(filepath.Join(snapStoreDir, "SECRET.PEM")); !os.IsNotExist(err) {
+				t.Fatalf("SECRET.PEM should be excluded from snapshot store on macOS/Windows, stat err=%v", err)
+			}
 		}
 		if _, err := os.Stat(filepath.Join(snapStoreDir, "secrets", "prod.env")); !os.IsNotExist(err) {
 			t.Fatalf("secrets/prod.env should be excluded from snapshot store, stat err=%v", err)
