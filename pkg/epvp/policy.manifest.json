@@ -1,0 +1,121 @@
+{
+  "$schema": "https://bonjoski.dev/schemas/ppms-v1.json",
+  "manifest_version": "1.0",
+  "epvp_version": "1.0",
+  "tool": "oathgate",
+  "display_name": "Oathgate Copy-on-Write Time-Travel Checkpoints",
+  "version": "0.2.3",
+  "description": "Instant local Copy-on-Write worktree snapshots, secret-redacted diffs, and reversible rewind with os.OpenRoot and SHA-512 verification.",
+  "category": "isolation_runtime",
+  "documentation_url": "https://github.com/bonjoski/oathgate/blob/main/README.md",
+  "schema": {
+    "type": "object",
+    "required": [
+      "require_open_root",
+      "deny_symlink_escape"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "max_snapshots": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 10000,
+        "default": 64,
+        "description": "Maximum number of unpinned snapshots retained per worktree",
+        "merge_strategy": "min",
+        "ui": {
+          "widget": "number",
+          "label": "Max Snapshots"
+        }
+      },
+      "max_snapshot_bytes": {
+        "type": "integer",
+        "minimum": 1048576,
+        "maximum": 10737418240,
+        "default": 536870912,
+        "description": "Maximum logical snapshot size in bytes per worktree capture",
+        "merge_strategy": "min",
+        "ui": {
+          "widget": "number",
+          "label": "Max Snapshot Bytes"
+        }
+      },
+      "require_open_root": {
+        "type": "boolean",
+        "default": true,
+        "description": "Enforce os.OpenRoot kernel confinement on all worktree and snapshot store operations",
+        "merge_strategy": "fail_closed_or",
+        "ui": {
+          "widget": "checkbox",
+          "label": "Require os.OpenRoot"
+        }
+      },
+      "deny_symlink_escape": {
+        "type": "boolean",
+        "default": true,
+        "description": "Refuse symlinks whose resolved targets escape the confined worktree root",
+        "merge_strategy": "fail_closed_or",
+        "ui": {
+          "widget": "checkbox",
+          "label": "Deny Symlink Escape"
+        }
+      },
+      "auto_bookmark_on_destructive": {
+        "type": "boolean",
+        "default": true,
+        "description": "Require an automatic pre-rewind safety checkpoint before destructive rewind operations (blocks --no-safety-snap)",
+        "merge_strategy": "fail_closed_or",
+        "ui": {
+          "widget": "checkbox",
+          "label": "Auto-Bookmark on Rewind"
+        }
+      },
+      "excluded_paths": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._/*-]{1,256}$"
+        },
+        "default": [
+          ".git/config",
+          "*.pem",
+          "*.key"
+        ],
+        "description": "Relative paths or glob patterns excluded from snapshot capture and diff previews",
+        "merge_strategy": "union",
+        "ui": {
+          "widget": "path_list",
+          "label": "Excluded Paths"
+        }
+      }
+    }
+  },
+  "defaults": {
+    "baseline": {
+      "max_snapshots": 64,
+      "max_snapshot_bytes": 536870912,
+      "require_open_root": true,
+      "deny_symlink_escape": true,
+      "auto_bookmark_on_destructive": true,
+      "excluded_paths": [
+        ".git/config",
+        "*.pem",
+        "*.key"
+      ]
+    },
+    "hardened": {
+      "max_snapshots": 25,
+      "max_snapshot_bytes": 268435456,
+      "require_open_root": true,
+      "deny_symlink_escape": true,
+      "auto_bookmark_on_destructive": true,
+      "excluded_paths": [
+        ".git/config",
+        "*.pem",
+        "*.key",
+        ".env",
+        ".env.*"
+      ]
+    }
+  }
+}

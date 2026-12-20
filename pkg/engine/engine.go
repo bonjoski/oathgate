@@ -51,12 +51,13 @@ func DefaultHomeDir() (string, error) {
 // Engine coordinates CoW snapshots, SQLite WAL DAG metadata, redacted diffs, atomic rewinds,
 // branching, GC, and Tinmind/Coppermind integration.
 type Engine struct {
-	homeDir   string
-	snapsDir  string
-	locksDir  string
-	ledger    *ledger.Store
-	cloner    cloner.Cloner
-	cloneOpts cloner.CloneOptions
+	homeDir             string
+	snapsDir            string
+	locksDir            string
+	ledger              *ledger.Store
+	cloner              cloner.Cloner
+	cloneOpts           cloner.CloneOptions
+	maxSnapsPerWorktree int
 }
 
 // Open opens or initializes an Oathgate Engine rooted at homeDir (default ~/.oathgate).
@@ -116,6 +117,28 @@ func (e *Engine) BackendName() string { return e.cloner.BackendName() }
 // SetCloneOptions overrides cloning limits (e.g. for custom depth/entry bounds in tests).
 func (e *Engine) SetCloneOptions(opts cloner.CloneOptions) {
 	e.cloneOpts = opts
+}
+
+// SetPolicyLimits applies active EPVP policy bounds to snapshot retention, byte caps, and excluded paths.
+func (e *Engine) SetPolicyLimits(maxSnaps int, maxBytes int64, excluded []string) {
+	if maxSnaps > 0 {
+		e.maxSnapsPerWorktree = maxSnaps
+	}
+	if maxBytes > 0 {
+		e.cloneOpts.MaxBytes = maxBytes
+	}
+	if excluded != nil {
+		cp := make([]string, len(excluded))
+		copy(cp, excluded)
+		e.cloneOpts.ExcludedPaths = cp
+	}
+}
+
+func (e *Engine) effectiveMaxSnaps() int {
+	if e.maxSnapsPerWorktree > 0 {
+		return e.maxSnapsPerWorktree
+	}
+	return DefaultMaxSnapsPerWorktree
 }
 
 // SnapOptions configures workspace checkpoint capture.
@@ -234,7 +257,7 @@ func (e *Engine) snapLocked(ctx context.Context, realWT, repoHash, wtID, trigger
 	}
 
 	if !opts.SkipAutoGC {
-		_, _ = e.GC(ctx, GCOptions{MaxSnapsPerWorktree: DefaultMaxSnapsPerWorktree, MaxAge: DefaultMaxAge})
+		_, _ = e.GC(ctx, GCOptions{MaxSnapsPerWorktree: e.effectiveMaxSnaps(), MaxAge: DefaultMaxAge})
 	}
 	return &SnapResult{Snapshot: snap}, nil
 }
@@ -312,7 +335,7 @@ func (e *Engine) Diff(ctx context.Context, worktree, snapID string) (*DiffSummar
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if strings.HasPrefix(rel, ".git/") || strings.HasPrefix(rel, ".oathgate/") {
+		if strings.HasPrefix(rel, ".git/") || strings.HasPrefix(rel, ".oathgate/") || cloner.MatchesExcludedPath(rel, e.cloneOpts.ExcludedPaths) {
 			continue
 		}
 		sHash, inSnap := snapFiles[rel]
@@ -438,6 +461,11 @@ func (e *Engine) Rewind(ctx context.Context, worktree, snapID string, opts Rewin
 	if err != nil {
 		return nil, fmt.Errorf("stage snapshot %s: %w", snap.ID, err)
 	}
+	if len(e.cloneOpts.ExcludedPaths) > 0 {
+		if perr := preserveExcludedInStage(realWT, stageDir, e.cloneOpts); perr != nil {
+			return nil, fmt.Errorf("preserve excluded paths during rewind: %w", perr)
+		}
+	}
 
 	// Swap staged entries into worktree cleanly (preserving .oathgate & .fabrial).
 	if err := swapWorktreeEntries(realWT, stageDir); err != nil {
@@ -511,7 +539,9 @@ type GCReport struct {
 // GC prunes oldest unpinned snapshots exceeding MaxSnapsPerWorktree or MaxAge.
 func (e *Engine) GC(ctx context.Context, opts GCOptions) (*GCReport, error) {
 	if opts.MaxSnapsPerWorktree <= 0 {
-		opts.MaxSnapsPerWorktree = DefaultMaxSnapsPerWorktree
+		opts.MaxSnapsPerWorktree = e.effectiveMaxSnaps()
+	} else if e.maxSnapsPerWorktree > 0 && opts.MaxSnapsPerWorktree > e.maxSnapsPerWorktree {
+		opts.MaxSnapsPerWorktree = e.maxSnapsPerWorktree
 	}
 	if opts.MaxAge <= 0 {
 		opts.MaxAge = DefaultMaxAge
@@ -1007,6 +1037,104 @@ func swapWorktreeEntries(realWT, stageDir string) error {
 		}
 	}
 	return nil
+}
+
+func preserveExcludedInStage(realWT, stageDir string, opts cloner.CloneOptions) error {
+	sRoot, err := os.OpenRoot(realWT)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = sRoot.Close() }()
+
+	dRoot, err := os.OpenRoot(stageDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dRoot.Close() }()
+
+	maxDepth := opts.MaxDepth
+	if maxDepth <= 0 {
+		maxDepth = cloner.DefaultMaxDepth
+	}
+	maxEntries := opts.MaxEntries
+	if maxEntries <= 0 {
+		maxEntries = cloner.DefaultMaxEntries
+	}
+	totalEntries := 0
+
+	var walk func(relDir string, depth int) error
+	walk = func(relDir string, depth int) error {
+		if depth > maxDepth {
+			return fmt.Errorf("%w (depth %d > %d at %q)", cloner.ErrMaxDepthExceeded, depth, maxDepth, relDir)
+		}
+		openName := "."
+		if relDir != "" {
+			openName = relDir
+		}
+		dirFile, err := sRoot.Open(openName)
+		if err != nil {
+			return err
+		}
+		entries, rerr := dirFile.ReadDir(-1)
+		_ = dirFile.Close()
+		if rerr != nil {
+			return rerr
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if relDir == "" && (name == ".oathgate" || name == ".oathgate.lock" || name == ".fabrial") {
+				continue
+			}
+			totalEntries++
+			if totalEntries > maxEntries {
+				return fmt.Errorf("%w (%d > %d)", cloner.ErrMaxEntriesExceeded, totalEntries, maxEntries)
+			}
+			rel := name
+			if relDir != "" {
+				rel = relDir + "/" + name
+			}
+			fi, err := sRoot.Lstat(rel)
+			if err != nil || fi.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
+			if fi.IsDir() {
+				if err := walk(rel, depth+1); err != nil {
+					return err
+				}
+				continue
+			}
+			if !fi.Mode().IsRegular() || !cloner.MatchesExcludedPath(rel, opts.ExcludedPaths) {
+				continue
+			}
+			if _, serr := dRoot.Lstat(rel); serr == nil {
+				continue
+			}
+			if dir := filepath.ToSlash(filepath.Dir(filepath.FromSlash(rel))); dir != "." && dir != "" {
+				if mkErr := dRoot.MkdirAll(dir, 0o700); mkErr != nil {
+					return mkErr
+				}
+			}
+			srcFile, err := sRoot.Open(rel)
+			if err != nil {
+				return err
+			}
+			dstFile, err := dRoot.OpenFile(rel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, fi.Mode().Perm())
+			if err != nil {
+				_ = srcFile.Close()
+				return err
+			}
+			_, copyErr := io.Copy(dstFile, srcFile)
+			_ = srcFile.Close()
+			if closeErr := dstFile.Close(); copyErr == nil && closeErr != nil {
+				return closeErr
+			}
+			if copyErr != nil {
+				return copyErr
+			}
+		}
+		return nil
+	}
+	return walk("", 0)
 }
 
 func buildRedactedDeadEndPayload(snap *ledger.Snapshot, worktree, reason, safetyID string) string {

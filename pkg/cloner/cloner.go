@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -24,15 +26,84 @@ var (
 	ErrSpecialFileBlocked = errors.New("oathgate security violation: special file (FIFO/socket/device) refused fail-closed")
 	ErrMaxDepthExceeded   = errors.New("oathgate security violation: directory depth exceeds max_depth limit")
 	ErrMaxEntriesExceeded = errors.New("oathgate security violation: workspace entry count exceeds max_entries limit")
+	ErrMaxBytesExceeded   = errors.New("oathgate security violation: workspace snapshot size exceeds max_snapshot_bytes limit")
 	ErrInvalidRoot        = errors.New("oathgate security violation: invalid source or destination root")
 )
 
 // CloneOptions configures fail-closed workspace cloning boundaries.
 type CloneOptions struct {
-	MaxDepth   int
-	MaxEntries int
-	SkipTop    map[string]bool // Top-level names to skip (e.g. ".oathgate")
-	SkipRel    map[string]bool // Relative slash paths to skip (e.g. ".git/index.lock")
+	MaxDepth      int
+	MaxEntries    int
+	MaxBytes      int64
+	SkipTop       map[string]bool // Top-level names to skip (e.g. ".oathgate")
+	SkipRel       map[string]bool // Relative slash paths to skip (e.g. ".git/index.lock")
+	ExcludedPaths []string        // Policy-configured glob/relative path exclusions
+}
+
+// MatchesExcludedPath reports whether rel (or any ancestor directory of rel) matches any worktree-relative exclusion pattern.
+func MatchesExcludedPath(rel string, patterns []string) bool {
+	if len(patterns) == 0 {
+		return false
+	}
+	normRel := strings.TrimPrefix(path.Clean(filepath.ToSlash(rel)), "./")
+	if normRel == "." || normRel == "" {
+		return false
+	}
+	caseFold := runtime.GOOS == "darwin" || runtime.GOOS == "windows"
+	if caseFold {
+		normRel = strings.ToLower(normRel)
+	}
+
+	// Build ancestor prefixes ("a", "a/b", "a/b/c.txt") so directory patterns like "secrets" or "secrets/"
+	// also exclude all descendants consistently across ValidateTree, Diff, and Rewind preservation.
+	prefixes := make([]string, 0, 4)
+	for i := 0; i < len(normRel); i++ {
+		if normRel[i] == '/' {
+			prefixes = append(prefixes, normRel[:i])
+		}
+	}
+	prefixes = append(prefixes, normRel)
+
+	for _, raw := range patterns {
+		pat := strings.TrimSpace(filepath.ToSlash(raw))
+		if pat == "" {
+			continue
+		}
+		pat = strings.TrimSuffix(pat, "/")
+		if pat == "" {
+			continue
+		}
+		pat = strings.TrimPrefix(path.Clean(pat), "./")
+		if pat == "" || pat == "." {
+			continue
+		}
+		if caseFold {
+			pat = strings.ToLower(pat)
+		}
+		if strings.HasSuffix(pat, "/*") {
+			dir := strings.TrimSuffix(pat, "/*")
+			for _, p := range prefixes {
+				if p == dir {
+					return true
+				}
+			}
+		}
+		for _, p := range prefixes {
+			if pat == p {
+				return true
+			}
+			if !strings.Contains(pat, "/") {
+				if ok, _ := path.Match(pat, path.Base(p)); ok {
+					return true
+				}
+				continue
+			}
+			if ok, _ := path.Match(pat, p); ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // CloneStats reports cloning telemetry and backend used.
@@ -140,14 +211,14 @@ func walkValidate(ctx context.Context, root *os.Root, realSrc, relDir string, de
 
 	for _, entry := range entries {
 		name := entry.Name()
-		if depth == 0 && opts.SkipTop[name] {
+		if depth == 0 && (opts.SkipTop[name] || MatchesExcludedPath(name, opts.ExcludedPaths)) {
 			continue
 		}
 		rel := name
 		if relDir != "" {
 			rel = relDir + "/" + name
 		}
-		if opts.SkipRel[rel] {
+		if opts.SkipRel[rel] || MatchesExcludedPath(rel, opts.ExcludedPaths) {
 			rep.skippedRelHits[rel] = true
 			continue
 		}
@@ -193,6 +264,9 @@ func walkValidate(ctx context.Context, root *os.Root, realSrc, relDir string, de
 
 		if mode.IsRegular() {
 			rep.bytesLogical += fi.Size()
+			if opts.MaxBytes > 0 && rep.bytesLogical > opts.MaxBytes {
+				return fmt.Errorf("%w (%d > %d)", ErrMaxBytesExceeded, rep.bytesLogical, opts.MaxBytes)
+			}
 		}
 	}
 	return nil
@@ -289,14 +363,14 @@ func copyTreeSafe(
 		}
 		for _, e := range entries {
 			name := e.Name()
-			if depth == 0 && opts.SkipTop[name] {
+			if depth == 0 && (opts.SkipTop[name] || MatchesExcludedPath(name, opts.ExcludedPaths)) {
 				continue
 			}
 			rel := name
 			if relDir != "" {
 				rel = relDir + "/" + name
 			}
-			if opts.SkipRel[rel] {
+			if opts.SkipRel[rel] || MatchesExcludedPath(rel, opts.ExcludedPaths) {
 				continue
 			}
 

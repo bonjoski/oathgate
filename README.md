@@ -92,6 +92,7 @@ oathgate gc --max-snaps 25 --max-hours 72 --dry-run
 oathgate gc --max-snaps 25 --max-hours 72
 oathgate doctor --fix --dry-run
 oathgate doctor --fix
+oathgate policy manifest --json
 oathgate completion zsh > "${fpath[1]}/_oathgate"
 ```
 
@@ -108,6 +109,7 @@ See [docs/use-cases/01-agent-time-travel-and-rewind.md](docs/use-cases/01-agent-
 | **Path & Privilege Safety** | `CLONE_NOFOLLOW`, escaping-symlink & FIFO/socket/device refusal, strict `og-YYYYMMDD-<8-hex>` IDs, `setuid`/`setgid`/`sticky` stripped |
 | **Rewind Safety** | Automatic `pre_rewind` safety snapshot before every rewind + fail-closed `.git/index.lock` guard |
 | **Secret Redaction** | All `diff` previews and `--record-dead-end` Coppermind payloads scrubbed via `tinmind/pkg/redact` |
+| **Policy Enforcement (`EPVP 1.0`)** | Embeds [`policy.manifest.json`](policy.manifest.json) (`oathgate policy manifest`), validates `oathgate policy validate --stdin`, and enforces `BONJOSKI_POLICY_OATHGATE` fail-closed at startup |
 
 ---
 

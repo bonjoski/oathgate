@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -66,7 +68,7 @@ func (c *darwinCloner) CloneTree(ctx context.Context, srcRoot, dstRoot string, o
 			return nil, ctx.Err()
 		}
 		name := e.Name()
-		if opts.SkipTop[name] {
+		if opts.SkipTop[name] || MatchesExcludedPath(name, opts.ExcludedPaths) {
 			continue
 		}
 		srcEntry := filepath.Join(realSrc, name)
@@ -75,7 +77,8 @@ func (c *darwinCloner) CloneTree(ctx context.Context, srcRoot, dstRoot string, o
 		if topNeedsSelective[name] {
 			subOpts := opts
 			subOpts.SkipTop = map[string]bool{}
-			subOpts.SkipRel = rebaseSkipRel(opts.SkipRel, name)
+			subOpts.SkipRel = mergeSkipMaps(rebaseSkipRel(opts.SkipRel, name), rebaseSkipRel(rep.skippedRelHits, name))
+			subOpts.ExcludedPaths = rebaseExcludedPaths(opts.ExcludedPaths, name)
 			subRep, verr := ValidateTree(ctx, srcEntry, subOpts)
 			if verr != nil {
 				return nil, verr
@@ -141,6 +144,43 @@ func rebaseSkipRel(m map[string]bool, prefix string) map[string]bool {
 	for k, v := range m {
 		if v && len(k) > len(p) && k[:len(p)] == p {
 			out[k[len(p):]] = true
+		}
+	}
+	return out
+}
+
+func mergeSkipMaps(a, b map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(a)+len(b))
+	for k, v := range a {
+		if v {
+			out[k] = true
+		}
+	}
+	for k, v := range b {
+		if v {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func rebaseExcludedPaths(patterns []string, prefix string) []string {
+	if len(patterns) == 0 {
+		return nil
+	}
+	var out []string
+	p := prefix + "/"
+	for _, raw := range patterns {
+		pat := strings.TrimPrefix(path.Clean(strings.TrimSuffix(strings.TrimSpace(filepath.ToSlash(raw)), "/")), "./")
+		if pat == "" || pat == "." {
+			continue
+		}
+		if !strings.Contains(pat, "/") {
+			out = append(out, pat)
+			continue
+		}
+		if strings.HasPrefix(pat, p) {
+			out = append(out, strings.TrimPrefix(pat, p))
 		}
 	}
 	return out

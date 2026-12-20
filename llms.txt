@@ -12,11 +12,12 @@
 - `oathgate gc [--max-snaps 25] [--max-hours 72] [--dry-run|-n] [--home <dir>] [--json]`: Prune expired/excess unpinned checkpoints.
 - `oathgate verify [<snap-id|latest>] [--dir <path>] [--home <dir>] [--json]`: Read-only CNSA 2.0 SHA-512 integrity verification (exits `3` on tamper).
 - `oathgate doctor [--fix [--dry-run|-n]] [--strict] [--home <dir>] [--json]`: Inspect CoW backend, `0700`/`0600` perms, WAL integrity, and v0.2.2 schema readiness (`--fix` safely tightens permissions via `O_NOFOLLOW`).
+- `oathgate policy <manifest [--json]|validate --stdin>`: Emit canonical PPMS v1 manifest ([`policy.manifest.json`](policy.manifest.json)) or validate EPVP 1.0 policy envelopes fail-closed over stdin.
 - `oathgate completion <bash|zsh|fish>`: Generate shell completion scripts.
 - `oathgate version [--json]`: Print version and VCS/Go provenance.
 
 ## Autonomous Agent Boundaries & Exit Codes
-- Safe autonomous read-only commands: `list`, `diff`, `verify`, `doctor` (without `--fix`), `gc --dry-run`, `rewind --dry-run`, `version`, `completion`.
+- Safe autonomous read-only commands: `list`, `diff`, `verify`, `doctor` (without `--fix`), `gc --dry-run`, `rewind --dry-run`, `policy manifest`, `policy validate --stdin`, `version`, `completion`.
 - Require explicit confirmation before mutating worktrees/stores: `rewind`, `branch`, `gc` (without `--dry-run`), `doctor --fix`.
-- Environment: `OATHGATE_HOME` (store override, default `~/.oathgate`), `OATHGATE_OUTPUT=json` (default JSON output/errors; also `--error-format=json`).
+- Environment: `OATHGATE_HOME` (store override, default `~/.oathgate`), `OATHGATE_OUTPUT=json` (default JSON output/errors; also `--error-format=json`), `BONJOSKI_POLICY_OATHGATE` (optional PPMS v1 JSON policy enforced fail-closed at startup).
 - Exit codes: `0` ok | `1` runtime / degraded doctor | `2` usage | `3` snapshot integrity tamper (`verify`) | `10` policy refusal | `11` snapshot not found | `126` unsafe store / symlink refused.

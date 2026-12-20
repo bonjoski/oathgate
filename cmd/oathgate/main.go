@@ -17,16 +17,21 @@ import (
 
 	"github.com/bonjoski/oathgate/pkg/cloner"
 	"github.com/bonjoski/oathgate/pkg/engine"
+	"github.com/bonjoski/oathgate/pkg/epvp"
 	"github.com/bonjoski/oathgate/pkg/ledger"
 	"github.com/bonjoski/oathgate/pkg/version"
 	"github.com/bonjoski/tinmind/pkg/ux"
 )
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	os.Exit(runWithIO(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
+	return runWithIO(args, os.Stdin, stdout, stderr)
+}
+
+func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		printHelp(stdout)
 		return ux.ExitOK
@@ -34,6 +39,26 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	sub := args[0]
 	rest := args[1:]
+
+	var activePolicy epvp.Policy
+	var policyActive bool
+	if sub != "policy" && sub != "-h" && sub != "--help" && sub != "help" {
+		var pErr error
+		activePolicy, policyActive, pErr = epvp.LoadFromEnv()
+		if pErr != nil {
+			asJSON := resolveJSONFlag(args, defaultJSONOutput())
+			showWhy := resolveBoolFlag(args, "why")
+			return renderFF(stderr, &ux.FixForwardError{
+				Tool:           "oathgate",
+				Code:           "OATHGATE_POLICY_INVALID",
+				Summary:        pErr.Error(),
+				RemediationCmd: "oathgate policy validate --stdin",
+				WhyOneLiner:    "BONJOSKI_POLICY_OATHGATE failed fail-closed PPMS v1 schema validation at startup.",
+				ExitCode:       ux.ExitPolicyDeny,
+			}, asJSON, showWhy)
+		}
+	}
+
 	switch sub {
 	case "-h", "--help", "help":
 		printHelp(stdout)
@@ -41,23 +66,25 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "-v", "--version", "version":
 		return cmdVersion(rest, stdout, stderr)
 	case "snap", "checkpoint":
-		return cmdSnap(rest, stdout, stderr)
+		return cmdSnap(rest, stdout, stderr, activePolicy, policyActive)
 	case "list", "ls", "log":
 		return cmdList(rest, stdout, stderr)
 	case "diff":
-		return cmdDiff(rest, stdout, stderr)
+		return cmdDiff(rest, stdout, stderr, activePolicy, policyActive)
 	case "rewind", "restore":
-		return cmdRewind(rest, stdout, stderr)
+		return cmdRewind(rest, stdout, stderr, activePolicy, policyActive)
 	case "branch", "fork":
-		return cmdBranch(rest, stdout, stderr)
+		return cmdBranch(rest, stdout, stderr, activePolicy, policyActive)
 	case "pin":
 		return cmdPin(rest, stdout, stderr)
 	case "gc", "prune":
-		return cmdGC(rest, stdout, stderr)
+		return cmdGC(rest, stdout, stderr, activePolicy, policyActive)
 	case "verify":
 		return cmdVerify(rest, stdout, stderr)
 	case "doctor":
 		return cmdDoctor(rest, stdout, stderr)
+	case "policy":
+		return cmdPolicy(rest, stdin, stdout, stderr)
 	case "completion":
 		return cmdCompletion(rest, stdout, stderr)
 	default:
@@ -78,10 +105,21 @@ func run(args []string, stdout, stderr io.Writer) int {
 			Code:           "OATHGATE_UNKNOWN_COMMAND",
 			Summary:        fmt.Sprintf("unknown command %q", sub),
 			RemediationCmd: "oathgate --help",
-			WhyOneLiner:    "Supported commands: snap, list, diff, rewind, branch, pin, gc, verify, doctor, completion, version.",
+			WhyOneLiner:    "Supported commands: snap, list, diff, rewind, branch, pin, gc, verify, doctor, policy, completion, version.",
 			ExitCode:       ux.ExitUsageErr,
 		}, asJSON, showWhy)
 	}
+}
+
+func openEngineWithPolicy(homeDir string, activePolicy epvp.Policy, policyActive bool) (*engine.Engine, error) {
+	eng, err := engine.Open(homeDir)
+	if err != nil {
+		return nil, err
+	}
+	if policyActive {
+		eng.SetPolicyLimits(activePolicy.MaxSnapshots, activePolicy.MaxSnapshotBytes, activePolicy.ExcludedPaths)
+	}
+	return eng, nil
 }
 
 func printHelp(w io.Writer) {
@@ -106,13 +144,15 @@ Retention & Integrity:
 
 Diagnostics:
   oathgate doctor [--fix [--dry-run]] [--strict] [--json]    Verify CoW backend, 0700/0600 perms, and WAL DB
+  oathgate policy <manifest|validate --stdin>                Inspect PPMS v1 manifest or validate EPVP 1.0 policy
   oathgate completion <bash|zsh|fish>                        Generate shell completions
   oathgate version [--json]                                  Print version and build provenance
 
 Environment & Exit Codes:
-  OATHGATE_HOME         Override checkpoint store directory (default ~/.oathgate)
-  OATHGATE_OUTPUT=json  Default output and errors to JSON (also --error-format=json)
-  Exit Codes:           0 ok | 1 runtime | 2 usage | 3 tamper detected | 10 policy deny | 11 not found | 126 unsafe store
+  OATHGATE_HOME             Override checkpoint store directory (default ~/.oathgate)
+  OATHGATE_OUTPUT=json      Default output and errors to JSON (also --error-format=json)
+  BONJOSKI_POLICY_OATHGATE  Optional PPMS v1 JSON policy enforced fail-closed at startup
+  Exit Codes:               0 ok | 1 runtime | 2 usage | 3 tamper detected | 10 policy deny | 11 not found | 126 unsafe store
 
 Run `+"`oathgate <command> --help`"+` for subcommand flags.
 `, version.Version)
@@ -144,7 +184,7 @@ func cmdVersion(args []string, stdout, stderr io.Writer) int {
 	return ux.ExitOK
 }
 
-func cmdSnap(args []string, stdout, stderr io.Writer) int {
+func cmdSnap(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy, policyActive bool) int {
 	fs := flag.NewFlagSet("snap", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	label := fs.String("m", "", "snapshot label / message")
@@ -165,7 +205,7 @@ func cmdSnap(args []string, stdout, stderr io.Writer) int {
 		return renderUsage(stderr, "OATHGATE_SNAP_ARGS", fmt.Sprintf("unexpected argument %q", fs.Arg(0)), "oathgate snap -m \"before refactor\"", *asJSON, *showWhy)
 	}
 
-	eng, err := engine.Open(*home)
+	eng, err := openEngineWithPolicy(*home, activePolicy, policyActive)
 	if err != nil {
 		return renderErr(stderr, err, *asJSON, *showWhy)
 	}
@@ -249,7 +289,7 @@ func cmdList(args []string, stdout, stderr io.Writer) int {
 	return ux.ExitOK
 }
 
-func cmdDiff(args []string, stdout, stderr io.Writer) int {
+func cmdDiff(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy, policyActive bool) int {
 	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	worktree := fs.String("dir", "", "target worktree directory")
@@ -273,7 +313,7 @@ func cmdDiff(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	eng, err := engine.Open(*home)
+	eng, err := openEngineWithPolicy(*home, activePolicy, policyActive)
 	if err != nil {
 		return renderErr(stderr, err, *asJSON, *showWhy)
 	}
@@ -304,7 +344,7 @@ func cmdDiff(args []string, stdout, stderr io.Writer) int {
 	return ux.ExitOK
 }
 
-func cmdRewind(args []string, stdout, stderr io.Writer) int {
+func cmdRewind(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy, policyActive bool) int {
 	fs := flag.NewFlagSet("rewind", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	reason := fs.String("reason", "", "why this path is being rewound")
@@ -333,7 +373,18 @@ func cmdRewind(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	eng, err := engine.Open(*home)
+	if policyActive && activePolicy.AutoBookmarkOnDestructive && *noSafety {
+		return renderFF(stderr, &ux.FixForwardError{
+			Tool:           "oathgate",
+			Code:           "OATHGATE_POLICY_DENIED",
+			Summary:        "--no-safety-snap is prohibited by BONJOSKI_POLICY_OATHGATE (auto_bookmark_on_destructive=true)",
+			RemediationCmd: "oathgate rewind latest",
+			WhyOneLiner:    "Policy requires an automatic pre-rewind safety checkpoint before destructive rewind operations.",
+			ExitCode:       ux.ExitPolicyDeny,
+		}, *asJSON, *showWhy)
+	}
+
+	eng, err := openEngineWithPolicy(*home, activePolicy, policyActive)
 	if err != nil {
 		return renderErr(stderr, err, *asJSON, *showWhy)
 	}
@@ -371,7 +422,7 @@ func cmdRewind(args []string, stdout, stderr io.Writer) int {
 	return ux.ExitOK
 }
 
-func cmdBranch(args []string, stdout, stderr io.Writer) int {
+func cmdBranch(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy, policyActive bool) int {
 	fs := flag.NewFlagSet("branch", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	home := fs.String("home", "", "override oathgate store directory")
@@ -406,7 +457,7 @@ func cmdBranch(args []string, stdout, stderr io.Writer) int {
 		return renderUsage(stderr, "OATHGATE_BRANCH_ARGS", fmt.Sprintf("unexpected extra argument %q", pos[2]), "oathgate branch <snap-id> ../repo-try-b", *asJSON, *showWhy)
 	}
 
-	eng, err := engine.Open(*home)
+	eng, err := openEngineWithPolicy(*home, activePolicy, policyActive)
 	if err != nil {
 		return renderErr(stderr, err, *asJSON, *showWhy)
 	}
@@ -475,7 +526,7 @@ func cmdPin(args []string, stdout, stderr io.Writer) int {
 	return ux.ExitOK
 }
 
-func cmdGC(args []string, stdout, stderr io.Writer) int {
+func cmdGC(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy, policyActive bool) int {
 	fs := flag.NewFlagSet("gc", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	maxSnaps := fs.Int("max-snaps", engine.DefaultMaxSnapsPerWorktree, "max unpinned snapshots per worktree")
@@ -492,14 +543,19 @@ func cmdGC(args []string, stdout, stderr io.Writer) int {
 	if fs.NArg() > 0 {
 		return renderUsage(stderr, "OATHGATE_GC_ARGS", fmt.Sprintf("unexpected argument %q", fs.Arg(0)), "oathgate gc [--max-snaps 25] [--max-hours 72]", *asJSON, *showWhy)
 	}
-	eng, err := engine.Open(*home)
+	eng, err := openEngineWithPolicy(*home, activePolicy, policyActive)
 	if err != nil {
 		return renderErr(stderr, err, *asJSON, *showWhy)
 	}
 	defer func() { _ = eng.Close() }()
 
+	effectiveMaxSnaps := *maxSnaps
+	if policyActive && activePolicy.MaxSnapshots > 0 && (effectiveMaxSnaps <= 0 || effectiveMaxSnaps > activePolicy.MaxSnapshots) {
+		effectiveMaxSnaps = activePolicy.MaxSnapshots
+	}
+
 	rep, err := eng.GC(context.Background(), engine.GCOptions{
-		MaxSnapsPerWorktree: *maxSnaps,
+		MaxSnapsPerWorktree: effectiveMaxSnaps,
 		MaxAge:              time.Duration(*maxHours) * time.Hour,
 		DryRun:              *dryRun || *dryRunShort,
 	})
@@ -938,7 +994,7 @@ _oathgate() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
     if [[ ${COMP_CWORD} -eq 1 ]]; then
-        COMPREPLY=( $(compgen -W "snap list diff rewind branch pin gc verify doctor completion version help" -- "${cur}") )
+        COMPREPLY=( $(compgen -W "snap list diff rewind branch pin gc verify doctor policy completion version help" -- "${cur}") )
         return 0
     fi
     case "${COMP_WORDS[1]}" in
@@ -967,6 +1023,7 @@ _oathgate() {
     'gc:Prune old unpinned checkpoints'
     'verify:Verify CNSA 2.0 SHA-512 snapshot integrity'
     'doctor:Verify CoW backend, store perms, and WAL DB'
+    'policy:Inspect PPMS v1 manifest or validate EPVP 1.0 policy'
     'completion:Generate shell completions'
     'version:Print version and build provenance'
   )
@@ -986,7 +1043,7 @@ _oathgate "$@"
 	case "fish":
 		_, _ = fmt.Fprint(stdout, `# fish completion for oathgate
 complete -c oathgate -f
-complete -c oathgate -n "__fish_use_subcommand" -a "snap list diff rewind branch pin gc verify doctor completion version help"
+complete -c oathgate -n "__fish_use_subcommand" -a "snap list diff rewind branch pin gc verify doctor policy completion version help"
 complete -c oathgate -n "__fish_seen_subcommand_from completion" -a "bash zsh fish"
 `)
 		return ux.ExitOK
@@ -1148,10 +1205,10 @@ func renderErr(w io.Writer, err error, asJSON, showWhy bool) int {
 		ff.RemediationCmd = "find . \\( -type p -o -type s \\)"
 		ff.WhyOneLiner = "FIFOs, Unix sockets, and device nodes are refused fail-closed during snapshot capture."
 		ff.ExitCode = ux.ExitSecurityErr
-	case errors.Is(err, cloner.ErrMaxDepthExceeded), errors.Is(err, cloner.ErrMaxEntriesExceeded):
+	case errors.Is(err, cloner.ErrMaxDepthExceeded), errors.Is(err, cloner.ErrMaxEntriesExceeded), errors.Is(err, cloner.ErrMaxBytesExceeded):
 		ff.Code = "OATHGATE_TREE_BOUNDS_EXCEEDED"
 		ff.RemediationCmd = "oathgate doctor"
-		ff.WhyOneLiner = "Workspace exceeded safety limits (max_depth=64 or max_entries=250,000)."
+		ff.WhyOneLiner = "Workspace exceeded safety limits (max_depth, max_entries, or max_snapshot_bytes)."
 		ff.ExitCode = ux.ExitPolicyDeny
 	case errors.Is(err, ledger.ErrInvalidSnapID):
 		ff.Code = "OATHGATE_INVALID_SNAP_ID"
