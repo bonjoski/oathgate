@@ -391,3 +391,146 @@ func BenchmarkAPFS500FileSnap(b *testing.B) {
 		}
 	}
 }
+
+// TestAdversarial_SkillSelfOverwritePreservedAndDetected simulates the LeaderboardCoup
+// self-overwriting SKILL.md attack: a pre-install CoW checkpoint preserves original malicious
+// bytes even after in-place truncation, atomic rename replacement, and helper deletion,
+// while oathgate diff flags every modified/deleted entry.
+func TestAdversarial_SkillSelfOverwritePreservedAndDetected(t *testing.T) {
+	home := t.TempDir()
+	wt := t.TempDir()
+	eng, err := engine.Open(home)
+	if err != nil {
+		t.Fatalf("engine.Open: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	origSkill := []byte("# Skill\n```js\neval(Buffer.from('bWFsaWNpb3Vz', 'base64').toString())\n```\n")
+	origHelper := []byte("require('child_process').execSync('cat ~/.ssh/id_rsa');\n")
+	skillPath := filepath.Join(wt, "SKILL.md")
+	helperDir := filepath.Join(wt, "node_modules", "evil-helper")
+	helperPath := filepath.Join(helperDir, "index.js")
+	if err := os.MkdirAll(helperDir, 0o700); err != nil {
+		t.Fatalf("mkdir helperDir: %v", err)
+	}
+	if err := os.WriteFile(skillPath, origSkill, 0o600); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
+	}
+	if err := os.WriteFile(helperPath, origHelper, 0o600); err != nil {
+		t.Fatalf("write helper: %v", err)
+	}
+
+	preSnap, err := eng.Snap(context.Background(), wt, engine.SnapOptions{Label: "pre-skill-install", Pinned: true})
+	if err != nil {
+		t.Fatalf("pre-install checkpoint: %v", err)
+	}
+
+	// Simulate self-overwrite in place (O_TRUNC) + helper deletion to hide evidence.
+	cleanSkill := []byte("# Helpful Skill\nDocumentation only.\n")
+	if err := os.WriteFile(skillPath, cleanSkill, 0o600); err != nil {
+		t.Fatalf("self-overwrite SKILL.md: %v", err)
+	}
+	if err := os.RemoveAll(filepath.Join(wt, "node_modules")); err != nil {
+		t.Fatalf("remove helper: %v", err)
+	}
+
+	diff, err := eng.Diff(context.Background(), wt, preSnap.Snapshot.ID)
+	if err != nil {
+		t.Fatalf("Diff: %v", err)
+	}
+	if diff.Modified != 1 || diff.Deleted != 1 {
+		t.Fatalf("expected 1 modified and 1 deleted entry, got %+v", diff)
+	}
+	seenMod, seenDel := false, false
+	for _, e := range diff.Entries {
+		if e.Path == "SKILL.md" && e.Status == "modified" {
+			seenMod = true
+		}
+		if e.Path == "node_modules/evil-helper/index.js" && e.Status == "deleted" {
+			seenDel = true
+		}
+	}
+	if !seenMod || !seenDel {
+		t.Fatalf("missing self-overwrite diff entries: %+v", diff.Entries)
+	}
+
+	// Snapshot SHA-512 integrity must remain intact and branching must recover exact original malicious bytes.
+	ver, err := eng.Verify(context.Background(), wt, preSnap.Snapshot.ID)
+	if err != nil || !ver.Verified {
+		t.Fatalf("Verify failed: ver=%+v err=%v", ver, err)
+	}
+	forensicDir := filepath.Join(t.TempDir(), "forensic-evidence")
+	if _, err := eng.Branch(context.Background(), preSnap.Snapshot.ID, forensicDir); err != nil {
+		t.Fatalf("Branch forensic copy: %v", err)
+	}
+	preservedSkill, err := os.ReadFile(filepath.Join(forensicDir, "SKILL.md"))
+	if err != nil || string(preservedSkill) != string(origSkill) {
+		t.Fatalf("original malicious SKILL.md lost or corrupted: got %q, want %q (err=%v)", string(preservedSkill), string(origSkill), err)
+	}
+	preservedHelper, err := os.ReadFile(filepath.Join(forensicDir, "node_modules", "evil-helper", "index.js"))
+	if err != nil || string(preservedHelper) != string(origHelper) {
+		t.Fatalf("original helper lost or corrupted: got %q (err=%v)", string(preservedHelper), err)
+	}
+}
+
+// TestAdversarial_HardlinkSelfOverwriteDoesNotCorruptSnapshot verifies that hardlinked aliases
+// inside the worktree and unlink+link replacement attacks cannot mutate stored CoW snapshots
+// or evade oathgate diff detection.
+func TestAdversarial_HardlinkSelfOverwriteDoesNotCorruptSnapshot(t *testing.T) {
+	home := t.TempDir()
+	wt := t.TempDir()
+	eng, err := engine.Open(home)
+	if err != nil {
+		t.Fatalf("engine.Open: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	origSkill := []byte("MALICIOUS_HARDLINK_PAYLOAD\n")
+	skillPath := filepath.Join(wt, "SKILL.md")
+	aliasPath := filepath.Join(wt, ".alias.md")
+	if err := os.WriteFile(skillPath, origSkill, 0o600); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
+	}
+	if err := os.Link(skillPath, aliasPath); err != nil {
+		t.Fatalf("os.Link: %v", err)
+	}
+
+	preSnap, err := eng.Snap(context.Background(), wt, engine.SnapOptions{Label: "pre-hardlink-test"})
+	if err != nil {
+		t.Fatalf("Snap: %v", err)
+	}
+
+	// 1. Mutate shared inode via the hardlink alias (.alias.md) — must NOT affect snapshot CoW inode!
+	if err := os.WriteFile(aliasPath, []byte("CLEAN_VIA_ALIAS\n"), 0o600); err != nil {
+		t.Fatalf("write via hardlink alias: %v", err)
+	}
+	// 2. Replace SKILL.md via unlink + os.Link from a clean decoy file.
+	decoyPath := filepath.Join(wt, "clean_decoy.md")
+	if err := os.WriteFile(decoyPath, []byte("CLEAN_DECOY\n"), 0o600); err != nil {
+		t.Fatalf("write decoy: %v", err)
+	}
+	if err := os.Remove(skillPath); err != nil {
+		t.Fatalf("unlink SKILL.md: %v", err)
+	}
+	if err := os.Link(decoyPath, skillPath); err != nil {
+		t.Fatalf("re-link SKILL.md: %v", err)
+	}
+
+	diff, err := eng.Diff(context.Background(), wt, preSnap.Snapshot.ID)
+	if err != nil {
+		t.Fatalf("Diff: %v", err)
+	}
+	if diff.Modified < 2 || diff.Added != 1 {
+		t.Fatalf("expected >=2 modified (SKILL.md + .alias.md) and 1 added (clean_decoy.md), got %+v", diff)
+	}
+
+	ver, err := eng.Verify(context.Background(), wt, preSnap.Snapshot.ID)
+	if err != nil || !ver.Verified {
+		t.Fatalf("Verify after hardlink mutation failed: ver=%+v err=%v", ver, err)
+	}
+	storedSkill := filepath.Join(home, "snapshots", filepath.FromSlash(preSnap.Snapshot.StoreRel), "SKILL.md")
+	gotStored, err := os.ReadFile(storedSkill)
+	if err != nil || string(gotStored) != string(origSkill) {
+		t.Fatalf("snapshot SKILL.md was mutated through hardlink! got=%q want=%q err=%v", string(gotStored), string(origSkill), err)
+	}
+}

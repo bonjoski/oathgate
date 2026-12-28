@@ -52,14 +52,14 @@ go install github.com/bonjoski/oathgate/cmd/oathgate@latest
 ### 1. Pre-Refactor Checkpoint, Secret-Safe Diff & Instant Rewind
 
 ```bash
-# Take an O(1) CoW checkpoint before letting an agent refactor
-oathgate snap -m "before auth refactor"
+# Take an O(1) CoW checkpoint before letting an agent refactor or installing a skill (`checkpoint` aliases `snap`)
+oathgate checkpoint -m "before auth refactor"
 # ✓ oathgate: snapshot og-20261214-a1b2c3d4 (apfs_clonefile, 6ms, 412 entries)
 
 # Capture bare snapshot ID for scripts (-q/--quiet)
-SNAP_ID=$(oathgate snap -m "baseline" -q)
+SNAP_ID=$(oathgate checkpoint -m "baseline" -q)
 
-# Inspect what changed (secrets in .env / logs are scrubbed automatically)
+# Inspect what changed or detect self-overwritten skill files (secrets in .env / logs are scrubbed automatically)
 oathgate diff latest
 
 # Preview rewind without modifying files, then roll back cleanly

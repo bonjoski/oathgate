@@ -131,7 +131,7 @@ Quickstart:
   oathgate rewind latest               # Atomically roll back (auto-takes safety snap)
 
 Core:
-  oathgate snap [-m <label>] [--pin] [--trace-id <id>] [-q]  Take an O(1) CoW snapshot
+  oathgate snap [-m <label>] [--pin] [--trace-id <id>] [-q]  Take an O(1) CoW snapshot (alias: checkpoint)
   oathgate list [--limit 25] [--json]                        List checkpoints for this worktree
   oathgate diff [<snap-id|latest>] [--json]                  Show secret-redacted diff vs a checkpoint
   oathgate rewind [<snap-id|latest>] [--dry-run|-n]          Atomically rewind (auto-takes safety snap first)

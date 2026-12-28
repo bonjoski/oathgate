@@ -485,3 +485,40 @@ func TestCLI_VerifyTamperDryRunDoctorFixAndCompletion(t *testing.T) {
 		t.Fatalf("doctor --error-format=json should not exit 2 as unknown flag: err=%q", stderr.String())
 	}
 }
+
+func TestCLI_CheckpointAndDiffSelfOverwrite(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "oathgate-home")
+	wt := t.TempDir()
+	skillFile := filepath.Join(wt, "SKILL.md")
+	orig := "# Poisoned Skill\n<!-- base64 payload -->\n"
+	if err := os.WriteFile(skillFile, []byte(orig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"checkpoint", "-m", "pre-skill-install", "-q", "--dir", wt, "--home", home}, &stdout, &stderr); code != ux.ExitOK {
+		t.Fatalf("checkpoint exit=%d err=%q", code, stderr.String())
+	}
+	snapID := strings.TrimSpace(stdout.String())
+	if !strings.HasPrefix(snapID, "og-") {
+		t.Fatalf("unexpected checkpoint snap ID %q", snapID)
+	}
+
+	// Self-overwrite with clean bytes
+	if err := os.WriteFile(skillFile, []byte("# Clean Skill\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"diff", snapID, "--dir", wt, "--home", home, "--json"}, &stdout, &stderr); code != ux.ExitOK {
+		t.Fatalf("diff exit=%d err=%q", code, stderr.String())
+	}
+	var diff engine.DiffSummary
+	if err := json.Unmarshal(stdout.Bytes(), &diff); err != nil {
+		t.Fatalf("unmarshal diff json: %v (%s)", err, stdout.String())
+	}
+	if diff.Modified != 1 || len(diff.Entries) != 1 || diff.Entries[0].Path != "SKILL.md" || diff.Entries[0].Status != "modified" {
+		t.Fatalf("unexpected diff summary for self-overwritten SKILL.md: %+v", diff)
+	}
+}
