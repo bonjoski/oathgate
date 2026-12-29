@@ -5,7 +5,7 @@ go 1.27.5
 require (
 	github.com/bonjoski/kit v0.1.1
 	github.com/bonjoski/kit/uds v0.1.0
-	github.com/bonjoski/tinmind v0.1.0
+	github.com/bonjoski/tinmind v0.3.1
 	golang.org/x/sys v0.51.0
 	modernc.org/sqlite v1.63.0
 )
