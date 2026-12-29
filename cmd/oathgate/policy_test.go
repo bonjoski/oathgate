@@ -11,14 +11,14 @@ import (
 
 	"github.com/bonjoski/oathgate/pkg/engine"
 	"github.com/bonjoski/oathgate/pkg/epvp"
-	"github.com/bonjoski/tinmind/pkg/ux"
+	"github.com/bonjoski/kit/ux"
 )
 
 func TestCLI_PolicyManifestAndValidate(t *testing.T) {
 	t.Run("manifest emits valid PPMS v1 JSON", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		code := runWithIO([]string{"policy", "manifest", "--json"}, nil, &stdout, &stderr)
-		if code != ux.ExitOK {
+		if code != exitOK {
 			t.Fatalf("expected exit 0, got %d (stderr=%s)", code, stderr.String())
 		}
 		var doc map[string]any
@@ -34,7 +34,7 @@ func TestCLI_PolicyManifestAndValidate(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		in := strings.NewReader(`{"protocol_version":"1.0","tool":"oathgate","policy":{"require_open_root":true,"deny_symlink_escape":true,"max_snapshots":12}}`)
 		code := runWithIO([]string{"policy", "validate", "--stdin"}, in, &stdout, &stderr)
-		if code != ux.ExitOK {
+		if code != exitOK {
 			t.Fatalf("expected exit 0, got %d (stdout=%s stderr=%s)", code, stdout.String(), stderr.String())
 		}
 		var resp epvp.Response
@@ -47,7 +47,7 @@ func TestCLI_PolicyManifestAndValidate(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		in := strings.NewReader(`{"protocol_version":"1.0","tool":"oathgate","policy":{"require_open_root":true,"deny_symlink_escape":true,"max_snapshots":99999}}`)
 		code := runWithIO([]string{"policy", "validate", "--stdin"}, in, &stdout, &stderr)
-		if code != ux.ExitGeneralErr {
+		if code != exitGeneralErr {
 			t.Fatalf("expected exit 1, got %d", code)
 		}
 		var resp epvp.Response
@@ -59,7 +59,7 @@ func TestCLI_PolicyManifestAndValidate(t *testing.T) {
 	t.Run("validate rejects missing --stdin or positional argv smuggling", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		code := runWithIO([]string{"policy", "validate", `{"policy":{}}`}, strings.NewReader(""), &stdout, &stderr)
-		if code != ux.ExitUsageErr {
+		if code != exitUsageErr {
 			t.Fatalf("expected exit 2 (usage), got %d", code)
 		}
 	})
@@ -70,8 +70,8 @@ func TestCLI_StartupPolicyFailClosedAndEnforcement(t *testing.T) {
 		t.Setenv("BONJOSKI_POLICY_OATHGATE", `{"require_open_root":true,"deny_symlink_escape":true,"evil":1}`)
 		var stdout, stderr bytes.Buffer
 		code := runWithIO([]string{"list", "--json"}, nil, &stdout, &stderr)
-		if code != ux.ExitPolicyDeny {
-			t.Fatalf("expected ExitPolicyDeny (%d), got %d (stderr=%q)", ux.ExitPolicyDeny, code, stderr.String())
+		if code != exitPolicyDeny {
+			t.Fatalf("expected ExitPolicyDeny (%d), got %d (stderr=%q)", exitPolicyDeny, code, stderr.String())
 		}
 		var ff ux.FixForwardError
 		if err := json.Unmarshal(stderr.Bytes(), &ff); err != nil || ff.Code != "OATHGATE_POLICY_INVALID" {
@@ -83,8 +83,8 @@ func TestCLI_StartupPolicyFailClosedAndEnforcement(t *testing.T) {
 		t.Setenv("BONJOSKI_POLICY_OATHGATE", strings.Repeat("a", epvp.MaxEnvPolicyBytes+16))
 		var stdout, stderr bytes.Buffer
 		code := runWithIO([]string{"version", "--json"}, nil, &stdout, &stderr)
-		if code != ux.ExitPolicyDeny {
-			t.Fatalf("expected ExitPolicyDeny (%d), got %d (stderr=%q)", ux.ExitPolicyDeny, code, stderr.String())
+		if code != exitPolicyDeny {
+			t.Fatalf("expected ExitPolicyDeny (%d), got %d (stderr=%q)", exitPolicyDeny, code, stderr.String())
 		}
 	})
 
@@ -105,7 +105,7 @@ func TestCLI_StartupPolicyFailClosedAndEnforcement(t *testing.T) {
 
 		var stdout, stderr bytes.Buffer
 		code := runWithIO([]string{"snap", "-m", "snap-1", "--dir", wt, "--home", home, "--json"}, nil, &stdout, &stderr)
-		if code != ux.ExitOK {
+		if code != exitOK {
 			t.Fatalf("snap-1 exit=%d stderr=%q", code, stderr.String())
 		}
 		var snap1 engine.SnapResult
@@ -137,7 +137,7 @@ func TestCLI_StartupPolicyFailClosedAndEnforcement(t *testing.T) {
 		stdout.Reset()
 		stderr.Reset()
 		code = runWithIO([]string{"diff", snap1.Snapshot.ID, "--dir", wt, "--home", home, "--json"}, nil, &stdout, &stderr)
-		if code != ux.ExitOK {
+		if code != exitOK {
 			t.Fatalf("diff exit=%d stderr=%q", code, stderr.String())
 		}
 		if strings.Contains(stdout.String(), "secret.pem") || strings.Contains(stdout.String(), "prod.env") {
@@ -148,7 +148,7 @@ func TestCLI_StartupPolicyFailClosedAndEnforcement(t *testing.T) {
 		stdout.Reset()
 		stderr.Reset()
 		code = runWithIO([]string{"rewind", snap1.Snapshot.ID, "--no-safety-snap", "--dir", wt, "--home", home, "--json"}, nil, &stdout, &stderr)
-		if code != ux.ExitPolicyDeny {
+		if code != exitPolicyDeny {
 			t.Fatalf("expected ExitPolicyDeny for --no-safety-snap, got %d (stderr=%q)", code, stderr.String())
 		}
 
@@ -156,7 +156,7 @@ func TestCLI_StartupPolicyFailClosedAndEnforcement(t *testing.T) {
 		stdout.Reset()
 		stderr.Reset()
 		code = runWithIO([]string{"rewind", snap1.Snapshot.ID, "--dir", wt, "--home", home, "--json"}, nil, &stdout, &stderr)
-		if code != ux.ExitOK {
+		if code != exitOK {
 			t.Fatalf("rewind exit=%d stderr=%q", code, stderr.String())
 		}
 		if _, err := os.Stat(filepath.Join(wt, ".git", "config")); err != nil {
@@ -174,14 +174,14 @@ func TestCLI_StartupPolicyFailClosedAndEnforcement(t *testing.T) {
 			_ = os.WriteFile(filepath.Join(wt, "app.go"), []byte("package app // "+lbl+"\n"), 0o600)
 			stdout.Reset()
 			stderr.Reset()
-			if code := runWithIO([]string{"snap", "-m", lbl, "--dir", wt, "--home", home, "--json"}, nil, &stdout, &stderr); code != ux.ExitOK {
-				t.Fatalf("%s exit=%d stderr=%q", lbl, code, stderr.String())
+			if c := runWithIO([]string{"snap", "-m", lbl, "--dir", wt, "--home", home, "--json"}, nil, &stdout, &stderr); c != exitOK {
+				t.Fatalf("%s exit=%d stderr=%q", lbl, c, stderr.String())
 			}
 		}
 		stdout.Reset()
 		stderr.Reset()
-		if code := runWithIO([]string{"list", "--dir", wt, "--home", home, "--json"}, nil, &stdout, &stderr); code != ux.ExitOK {
-			t.Fatalf("list exit=%d stderr=%q", code, stderr.String())
+		if c := runWithIO([]string{"list", "--dir", wt, "--home", home, "--json"}, nil, &stdout, &stderr); c != exitOK {
+			t.Fatalf("list exit=%d stderr=%q", c, stderr.String())
 		}
 		var listed []map[string]any
 		if err := json.Unmarshal(stdout.Bytes(), &listed); err != nil {
@@ -196,7 +196,7 @@ func TestCLI_StartupPolicyFailClosedAndEnforcement(t *testing.T) {
 		stdout.Reset()
 		stderr.Reset()
 		code = runWithIO([]string{"snap", "-m", "too-big", "--dir", wt, "--home", home, "--json"}, nil, &stdout, &stderr)
-		if code != ux.ExitPolicyDeny {
+		if code != exitPolicyDeny {
 			t.Fatalf("expected ExitPolicyDeny for max_snapshot_bytes overflow, got %d (stderr=%q)", code, stderr.String())
 		}
 	})

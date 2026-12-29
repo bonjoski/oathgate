@@ -179,7 +179,7 @@ func (e *Engine) Snap(ctx context.Context, worktree string, opts SnapOptions) (*
 		}
 	}
 
-	unlock, err := e.lockWorktree(wtID)
+	unlock, err := e.lockWorktree(ctx, wtID)
 	if err != nil {
 		return nil, err
 	}
@@ -425,7 +425,7 @@ func (e *Engine) Rewind(ctx context.Context, worktree, snapID string, opts Rewin
 		}, nil
 	}
 
-	unlock, err := e.lockWorktree(wtID)
+	unlock, err := e.lockWorktree(ctx, wtID)
 	if err != nil {
 		return nil, err
 	}
@@ -680,26 +680,8 @@ func (e *Engine) safeSnapPath(snap *ledger.Snapshot) (string, error) {
 	return full, nil
 }
 
-func (e *Engine) lockWorktree(wtID string) (func(), error) {
-	root, err := os.OpenRoot(e.locksDir)
-	if err != nil {
-		return nil, err
-	}
-	f, err := root.OpenFile(wtID+".lock", os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		_ = root.Close()
-		return nil, err
-	}
-	if err := acquireWorktreeLock(f); err != nil {
-		_ = f.Close()
-		_ = root.Close()
-		return nil, err
-	}
-	return func() {
-		releaseWorktreeLock(f)
-		_ = f.Close()
-		_ = root.Close()
-	}, nil
+func (e *Engine) lockWorktree(ctx context.Context, wtID string) (func(), error) {
+	return lockWorktreeOS(ctx, filepath.Join(e.locksDir, wtID+".lock"), e.locksDir)
 }
 
 func ensureSafeDir(dir string) error {

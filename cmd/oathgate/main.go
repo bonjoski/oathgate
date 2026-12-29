@@ -20,7 +20,16 @@ import (
 	"github.com/bonjoski/oathgate/pkg/epvp"
 	"github.com/bonjoski/oathgate/pkg/ledger"
 	"github.com/bonjoski/oathgate/pkg/version"
-	"github.com/bonjoski/tinmind/pkg/ux"
+	"github.com/bonjoski/kit/ux"
+)
+
+const (
+	exitOK          = 0
+	exitGeneralErr  = 1
+	exitUsageErr    = 2
+	exitPolicyDeny  = 10
+	exitNotFound    = 11
+	exitSecurityErr = 126
 )
 
 func main() {
@@ -34,7 +43,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		printHelp(stdout)
-		return ux.ExitOK
+		return exitOK
 	}
 
 	sub := args[0]
@@ -54,7 +63,7 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				Summary:        pErr.Error(),
 				RemediationCmd: "oathgate policy validate --stdin",
 				WhyOneLiner:    "BONJOSKI_POLICY_OATHGATE failed fail-closed PPMS v1 schema validation at startup.",
-				ExitCode:       ux.ExitPolicyDeny,
+				ExitCode:       exitPolicyDeny,
 			}, asJSON, showWhy)
 		}
 	}
@@ -62,7 +71,7 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	switch sub {
 	case "-h", "--help", "help":
 		printHelp(stdout)
-		return ux.ExitOK
+		return exitOK
 	case "-v", "--version", "version":
 		return cmdVersion(rest, stdout, stderr)
 	case "snap", "checkpoint":
@@ -97,7 +106,7 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				Summary:        fmt.Sprintf("unknown flag %q", sub),
 				RemediationCmd: "oathgate --help",
 				WhyOneLiner:    "Place subcommand flags after the command name (e.g. `oathgate doctor --json`).",
-				ExitCode:       ux.ExitUsageErr,
+				ExitCode:       exitUsageErr,
 			}, asJSON, showWhy)
 		}
 		return renderFF(stderr, &ux.FixForwardError{
@@ -106,7 +115,7 @@ func runWithIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			Summary:        fmt.Sprintf("unknown command %q", sub),
 			RemediationCmd: "oathgate --help",
 			WhyOneLiner:    "Supported commands: snap, list, diff, rewind, branch, pin, gc, verify, doctor, policy, completion, version.",
-			ExitCode:       ux.ExitUsageErr,
+			ExitCode:       exitUsageErr,
 		}, asJSON, showWhy)
 	}
 }
@@ -178,10 +187,10 @@ func cmdVersion(args []string, stdout, stderr io.Writer) int {
 			"go_version": runtime.Version(),
 			"os_arch":    runtime.GOOS + "/" + runtime.GOARCH,
 		})
-		return ux.ExitOK
+		return exitOK
 	}
 	_, _ = fmt.Fprintf(stdout, "oathgate v%s\n", version.Version)
-	return ux.ExitOK
+	return exitOK
 }
 
 func cmdSnap(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy, policyActive bool) int {
@@ -223,12 +232,12 @@ func cmdSnap(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy, 
 
 	if *asJSON {
 		_ = json.NewEncoder(stdout).Encode(res)
-		return ux.ExitOK
+		return exitOK
 	}
 	s := res.Snapshot
 	if *quiet || *quietShort {
 		_, _ = fmt.Fprintln(stdout, s.ID)
-		return ux.ExitOK
+		return exitOK
 	}
 	tag := ""
 	if res.Deduplicated {
@@ -238,7 +247,7 @@ func cmdSnap(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy, 
 	if s.TinmindID != "" {
 		_, _ = fmt.Fprintf(stdout, "  Trace:  tinmind replay %s\n", s.TinmindID)
 	}
-	return ux.ExitOK
+	return exitOK
 }
 
 func cmdList(args []string, stdout, stderr io.Writer) int {
@@ -272,11 +281,11 @@ func cmdList(args []string, stdout, stderr io.Writer) int {
 			snaps = []ledger.Snapshot{}
 		}
 		_ = json.NewEncoder(stdout).Encode(snaps)
-		return ux.ExitOK
+		return exitOK
 	}
 	if len(snaps) == 0 {
 		_, _ = fmt.Fprintln(stdout, "No checkpoints recorded for this worktree. Run `oathgate snap -m \"baseline\"` to create one.")
-		return ux.ExitOK
+		return exitOK
 	}
 	for _, s := range snaps {
 		pinTag := " "
@@ -286,7 +295,7 @@ func cmdList(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stdout, "%s %-20s  %-14s  %4dms  %-11s  %s  %s\n",
 			pinTag, s.ID, s.CoWBackend, s.DurationMs, s.Trigger, s.CreatedAt.Format(time.RFC3339), ux.SanitizeSingleLine(s.Label))
 	}
-	return ux.ExitOK
+	return exitOK
 }
 
 func cmdDiff(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy, policyActive bool) int {
@@ -325,7 +334,7 @@ func cmdDiff(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy, 
 	}
 	if *asJSON {
 		_ = json.NewEncoder(stdout).Encode(diff)
-		return ux.ExitOK
+		return exitOK
 	}
 	_, _ = fmt.Fprintf(stdout, "Diff vs %s: +%d added, ~%d modified, -%d deleted\n", diff.SnapID, diff.Added, diff.Modified, diff.Deleted)
 	for _, e := range diff.Entries {
@@ -341,7 +350,7 @@ func cmdDiff(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy, 
 			_, _ = fmt.Fprintf(stdout, "      %s\n", ux.SanitizeSingleLine(e.Preview))
 		}
 	}
-	return ux.ExitOK
+	return exitOK
 }
 
 func cmdRewind(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy, policyActive bool) int {
@@ -380,7 +389,7 @@ func cmdRewind(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy
 			Summary:        "--no-safety-snap is prohibited by BONJOSKI_POLICY_OATHGATE (auto_bookmark_on_destructive=true)",
 			RemediationCmd: "oathgate rewind latest",
 			WhyOneLiner:    "Policy requires an automatic pre-rewind safety checkpoint before destructive rewind operations.",
-			ExitCode:       ux.ExitPolicyDeny,
+			ExitCode:       exitPolicyDeny,
 		}, *asJSON, *showWhy)
 	}
 
@@ -401,7 +410,7 @@ func cmdRewind(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy
 	}
 	if *asJSON {
 		_ = json.NewEncoder(stdout).Encode(res)
-		return ux.ExitOK
+		return exitOK
 	}
 	if res.DryRun {
 		added, mod, del := 0, 0, 0
@@ -410,7 +419,7 @@ func cmdRewind(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy
 		}
 		_, _ = fmt.Fprintf(stdout, "dry-run: would rewind worktree to %s (%s): +%d, ~%d, -%d vs current\n",
 			res.RestoredSnapID, res.Backend, added, mod, del)
-		return ux.ExitOK
+		return exitOK
 	}
 	_, _ = fmt.Fprintf(stdout, "✓ oathgate: rewound worktree to %s (%s)\n", res.RestoredSnapID, res.Backend)
 	if res.SafetySnapID != "" {
@@ -419,7 +428,7 @@ func cmdRewind(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy
 	if res.DeadEndRecorded {
 		_, _ = fmt.Fprintln(stdout, "  Memory: recorded sanitized dead_end in coppermind")
 	}
-	return ux.ExitOK
+	return exitOK
 }
 
 func cmdBranch(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy, policyActive bool) int {
@@ -472,10 +481,10 @@ func cmdBranch(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy
 			"snapshot_id": snap.ID,
 			"target_dir":  pos[1],
 		})
-		return ux.ExitOK
+		return exitOK
 	}
 	_, _ = fmt.Fprintf(stdout, "✓ oathgate: branched %s -> %s\n", snap.ID, pos[1])
-	return ux.ExitOK
+	return exitOK
 }
 
 func cmdPin(args []string, stdout, stderr io.Writer) int {
@@ -516,14 +525,14 @@ func cmdPin(args []string, stdout, stderr io.Writer) int {
 	}
 	if *asJSON {
 		_ = json.NewEncoder(stdout).Encode(map[string]any{"snap_id": snapArg, "pinned": !*unpin})
-		return ux.ExitOK
+		return exitOK
 	}
 	action := "pinned"
 	if *unpin {
 		action = "unpinned"
 	}
 	_, _ = fmt.Fprintf(stdout, "✓ oathgate: %s %s\n", action, snapArg)
-	return ux.ExitOK
+	return exitOK
 }
 
 func cmdGC(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy, policyActive bool) int {
@@ -564,17 +573,17 @@ func cmdGC(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy, po
 	}
 	if *asJSON {
 		_ = json.NewEncoder(stdout).Encode(rep)
-		return ux.ExitOK
+		return exitOK
 	}
 	if rep.DryRun {
 		_, _ = fmt.Fprintf(stdout, "dry-run: oathgate gc would remove %d, keep %d (%d pinned)\n", rep.Removed, rep.Kept, rep.Pinned)
 		for _, id := range rep.WouldRemove {
 			_, _ = fmt.Fprintf(stdout, "  would remove %s\n", id)
 		}
-		return ux.ExitOK
+		return exitOK
 	}
 	_, _ = fmt.Fprintf(stdout, "✓ oathgate gc: removed %d, kept %d (%d pinned)\n", rep.Removed, rep.Kept, rep.Pinned)
-	return ux.ExitOK
+	return exitOK
 }
 
 func cmdVerify(args []string, stdout, stderr io.Writer) int {
@@ -613,16 +622,16 @@ func cmdVerify(args []string, stdout, stderr io.Writer) int {
 	}
 	if *asJSON {
 		_ = json.NewEncoder(stdout).Encode(rep)
-		return ux.ExitOK
+		return exitOK
 	}
 	if rep.LegacyNoDigest {
 		_, _ = fmt.Fprintf(stdout, "⚠ oathgate: snapshot %s has no legacy content_digest recorded (actual %s, %d entries)\n",
 			rep.SnapID, rep.ActualDigest[:23]+"...", rep.FileCount)
-		return ux.ExitOK
+		return exitOK
 	}
 	_, _ = fmt.Fprintf(stdout, "✓ oathgate: snapshot %s verified (%s, %d entries)\n",
 		rep.SnapID, rep.ActualDigest[:23]+"...", rep.FileCount)
-	return ux.ExitOK
+	return exitOK
 }
 
 type doctorCheck struct {
@@ -667,7 +676,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 	backendName := cloner.New().BackendName()
 	checks := make([]doctorCheck, 0, 5)
 	overallStatus := "ok"
-	exitCode := ux.ExitOK
+	exitCode := exitOK
 
 	checks = append(checks, doctorCheck{
 		Name:   "cow-backend",
@@ -696,7 +705,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 			},
 		)
 		if *strict {
-			exitCode = ux.ExitGeneralErr
+			exitCode = exitGeneralErr
 		}
 	} else if statErr != nil {
 		return renderErr(stderr, fmt.Errorf("%w: %v", engine.ErrUnsafeHomeDir, statErr), *asJSON, *showWhy)
@@ -738,7 +747,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 				Remediation: rem,
 			})
 			overallStatus = "degraded"
-			exitCode = ux.ExitGeneralErr
+			exitCode = exitGeneralErr
 		} else {
 			detail := fmt.Sprintf("%s verified non-symlink mode %04o", ux.SanitizeSingleLine(absHome), perm)
 			if remediatedHome {
@@ -777,7 +786,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 				Remediation: "oathgate snap -m \"baseline\"",
 			})
 			if *strict {
-				exitCode = ux.ExitGeneralErr
+				exitCode = exitGeneralErr
 			}
 		} else if dbErr != nil {
 			return renderErr(stderr, fmt.Errorf("%w: %v", engine.ErrUnsafeHomeDir, dbErr), *asJSON, *showWhy)
@@ -801,7 +810,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) int {
 					Remediation: "oathgate doctor --fix",
 				})
 				overallStatus = "degraded"
-				exitCode = ux.ExitGeneralErr
+				exitCode = exitGeneralErr
 			} else {
 				checks = append(checks, doctorCheck{
 					Name:   "ledger-db",
@@ -941,7 +950,7 @@ func checkLedgerDryRun(absHome string, checks *[]doctorCheck, overallStatus *str
 				Remediation: "oathgate doctor --fix",
 			})
 			*overallStatus = "degraded"
-			*exitCode = ux.ExitGeneralErr
+			*exitCode = exitGeneralErr
 		}
 	}
 	if !planned {
@@ -1008,7 +1017,7 @@ _oathgate() {
 }
 complete -F _oathgate oathgate
 `)
-		return ux.ExitOK
+		return exitOK
 	case "zsh":
 		_, _ = fmt.Fprint(stdout, `#compdef oathgate
 _oathgate() {
@@ -1039,14 +1048,14 @@ _oathgate() {
 }
 _oathgate "$@"
 `)
-		return ux.ExitOK
+		return exitOK
 	case "fish":
 		_, _ = fmt.Fprint(stdout, `# fish completion for oathgate
 complete -c oathgate -f
 complete -c oathgate -n "__fish_use_subcommand" -a "snap list diff rewind branch pin gc verify doctor policy completion version help"
 complete -c oathgate -n "__fish_seen_subcommand_from completion" -a "bash zsh fish"
 `)
-		return ux.ExitOK
+		return exitOK
 	default:
 		return renderUsage(stderr, "OATHGATE_COMPLETION_SHELL", fmt.Sprintf("unsupported or missing shell %q (expected bash, zsh, or fish)", shellArg), "oathgate completion zsh", *asJSON, *showWhy)
 	}
@@ -1121,7 +1130,7 @@ func parseOathgateFlags(fs *flag.FlagSet, args []string, stdout, stderr io.Write
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			printSubcommandHelp(stdout, usageHeader, fs)
-			return ux.ExitOK, false
+			return exitOK, false
 		}
 		asJSON := resolveJSONFlag(args, defaultJSONOutput())
 		showWhy := resolveBoolFlag(args, "why")
@@ -1141,7 +1150,7 @@ func parseOathgateFlags(fs *flag.FlagSet, args []string, stdout, stderr io.Write
 			return renderUsage(stderr, errCode, fmt.Sprintf("unsupported --error-format %q (want text or json)", *errFmt), remediationCmd, asJSON, showWhy), false
 		}
 	}
-	return ux.ExitOK, true
+	return exitOK, true
 }
 
 func printSubcommandHelp(w io.Writer, usageHeader string, fs *flag.FlagSet) {
@@ -1180,7 +1189,7 @@ func renderUsage(w io.Writer, code, msg, fix string, asJSON, showWhy bool) int {
 		Summary:        msg,
 		RemediationCmd: fix,
 		WhyOneLiner:    "Run `oathgate --help` to see all supported checkpoint commands.",
-		ExitCode:       ux.ExitUsageErr,
+		ExitCode:       exitUsageErr,
 	}, asJSON, showWhy)
 }
 
@@ -1191,50 +1200,49 @@ func renderErr(w io.Writer, err error, asJSON, showWhy bool) int {
 		Summary:        err.Error(),
 		RemediationCmd: "oathgate doctor",
 		WhyOneLiner:    "Inspect store permissions and snapshot IDs with `oathgate doctor` and `oathgate list`.",
-		ExitCode:       ux.ExitGeneralErr,
+		ExitCode:       exitGeneralErr,
 	}
 	switch {
 	case errors.Is(err, cloner.ErrEscapingSymlink):
 		ff.Code = "OATHGATE_ESCAPING_SYMLINK"
 		ff.RemediationCmd = "find . -type l -ls"
-		ff.WhyOneLiner = "Symlinks pointing outside the worktree are refused fail-closed to prevent host file exfiltration."
-		ff.DeepWhy = "Oathgate validates every symlink with Lstat + containment checks before invoking APFS clonefile/FICLONE so untrusted agent trees cannot smuggle ~/.ssh or /etc into checkpoints."
-		ff.ExitCode = ux.ExitSecurityErr
+		ff.WhyOneLiner = "Symlinks pointing outside the worktree are refused fail-closed before invoking APFS clonefile/FICLONE so untrusted agent trees cannot smuggle host files into checkpoints."
+		ff.ExitCode = exitSecurityErr
 	case errors.Is(err, cloner.ErrSpecialFileBlocked):
 		ff.Code = "OATHGATE_SPECIAL_FILE_BLOCKED"
 		ff.RemediationCmd = "find . \\( -type p -o -type s \\)"
 		ff.WhyOneLiner = "FIFOs, Unix sockets, and device nodes are refused fail-closed during snapshot capture."
-		ff.ExitCode = ux.ExitSecurityErr
+		ff.ExitCode = exitSecurityErr
 	case errors.Is(err, cloner.ErrMaxDepthExceeded), errors.Is(err, cloner.ErrMaxEntriesExceeded), errors.Is(err, cloner.ErrMaxBytesExceeded):
 		ff.Code = "OATHGATE_TREE_BOUNDS_EXCEEDED"
 		ff.RemediationCmd = "oathgate doctor"
 		ff.WhyOneLiner = "Workspace exceeded safety limits (max_depth, max_entries, or max_snapshot_bytes)."
-		ff.ExitCode = ux.ExitPolicyDeny
+		ff.ExitCode = exitPolicyDeny
 	case errors.Is(err, ledger.ErrInvalidSnapID):
 		ff.Code = "OATHGATE_INVALID_SNAP_ID"
 		ff.RemediationCmd = "oathgate list"
 		ff.WhyOneLiner = "Snapshot IDs must match og-YYYYMMDD-<8-hex> with zero path traversal characters."
-		ff.ExitCode = ux.ExitPolicyDeny
+		ff.ExitCode = exitPolicyDeny
 	case errors.Is(err, ledger.ErrSnapNotFound), errors.Is(err, engine.ErrNoSnapshots):
 		ff.Code = "OATHGATE_SNAP_NOT_FOUND"
 		ff.RemediationCmd = "oathgate list"
 		ff.WhyOneLiner = "No matching checkpoint exists for this worktree."
-		ff.ExitCode = ux.ExitNotFound
+		ff.ExitCode = exitNotFound
 	case errors.Is(err, engine.ErrActiveGitLock):
 		ff.Code = "OATHGATE_ACTIVE_GIT_LOCK"
 		ff.RemediationCmd = "ls -la .git/index.lock"
 		ff.WhyOneLiner = "Rewind paused because .git/index.lock is active; wait for git to finish before rewinding."
-		ff.ExitCode = ux.ExitPolicyDeny
+		ff.ExitCode = exitPolicyDeny
 	case errors.Is(err, engine.ErrUnsafeHomeDir), errors.Is(err, ledger.ErrSymlinkRefused), errors.Is(err, ledger.ErrUnsafeLedger):
 		ff.Code = "OATHGATE_UNSAFE_STORE"
 		ff.RemediationCmd = "chmod 0700 ~/.oathgate && chmod 0600 ~/.oathgate/ledger.db && oathgate doctor"
 		ff.WhyOneLiner = "Oathgate store directories and ledger files (including -wal/-shm sidecars) must be regular, user-owned, non-symlink paths."
-		ff.ExitCode = ux.ExitSecurityErr
+		ff.ExitCode = exitSecurityErr
 	case errors.Is(err, ledger.ErrCorruptLedger):
 		ff.Code = "OATHGATE_CORRUPT_LEDGER"
 		ff.RemediationCmd = "oathgate doctor --json"
 		ff.WhyOneLiner = "Oathgate ledger.db failed read-only SQLite integrity or schema verification."
-		ff.ExitCode = ux.ExitGeneralErr
+		ff.ExitCode = exitGeneralErr
 	case errors.Is(err, engine.ErrSnapshotTampered):
 		ff.Code = "OATHGATE_SNAPSHOT_TAMPERED"
 		ff.RemediationCmd = "oathgate list && oathgate doctor --json"

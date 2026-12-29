@@ -7,7 +7,7 @@ import (
 	"io"
 
 	"github.com/bonjoski/oathgate/pkg/epvp"
-	"github.com/bonjoski/tinmind/pkg/ux"
+	"github.com/bonjoski/kit/ux"
 )
 
 func cmdPolicy(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -24,13 +24,13 @@ Subcommands:
 
 	if len(args) == 0 {
 		_, _ = fmt.Fprintln(stdout, usage)
-		return ux.ExitUsageErr
+		return exitUsageErr
 	}
 
 	switch args[0] {
 	case "-h", "--help", "help":
 		_, _ = fmt.Fprintln(stdout, usage)
-		return ux.ExitOK
+		return exitOK
 	case "manifest":
 		return cmdPolicyManifest(args[1:], stdout, stderr)
 	case "validate":
@@ -56,12 +56,12 @@ func cmdPolicyManifest(args []string, stdout, stderr io.Writer) int {
 	raw := epvp.ManifestBytes()
 	if _, err := stdout.Write(raw); err != nil {
 		_, _ = fmt.Fprintf(stderr, "Error writing policy manifest: %v\n", err)
-		return ux.ExitGeneralErr
+		return exitGeneralErr
 	}
 	if len(raw) > 0 && raw[len(raw)-1] != '\n' {
 		_, _ = fmt.Fprintln(stdout)
 	}
-	return ux.ExitOK
+	return exitOK
 }
 
 func cmdPolicyValidate(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -83,17 +83,17 @@ func cmdPolicyValidate(args []string, stdin io.Reader, stdout, stderr io.Writer)
 			Summary:        "oathgate policy validate requires --stdin with no positional arguments",
 			RemediationCmd: "oathgate policy validate --stdin",
 			WhyOneLiner:    "Policy payloads must arrive over stdin so policy internals never leak via process argv.",
-			ExitCode:       ux.ExitUsageErr,
+			ExitCode:       exitUsageErr,
 		}, *asJSON, *showWhy)
 	}
 
 	resp := epvp.ValidateReader(stdin)
 	if err := json.NewEncoder(stdout).Encode(resp); err != nil {
 		_, _ = fmt.Fprintf(stderr, "Error encoding validation response: %v\n", err)
-		return ux.ExitGeneralErr
+		return exitGeneralErr
 	}
 	if !resp.Valid {
-		return ux.ExitGeneralErr
+		return exitGeneralErr
 	}
-	return ux.ExitOK
+	return exitOK
 }

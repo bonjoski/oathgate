@@ -8,8 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bonjoski/kit/ux"
+	"github.com/bonjoski/oathgate/pkg/cloner"
 	"github.com/bonjoski/oathgate/pkg/engine"
-	"github.com/bonjoski/tinmind/pkg/ux"
 )
 
 func TestCLI_FullLifecycleWithTinmindBookmark(t *testing.T) {
@@ -92,7 +93,7 @@ func TestCLI_HelpStdoutUnknownFlagsAndEnvJSON(t *testing.T) {
 	for _, sub := range subcommands {
 		var stdout, stderr bytes.Buffer
 		code := run([]string{sub, "--help"}, &stdout, &stderr)
-		if code != ux.ExitOK {
+		if code != exitOK {
 			t.Fatalf("%s --help exit=%d stderr=%q", sub, code, stderr.String())
 		}
 		if stderr.Len() != 0 {
@@ -107,7 +108,7 @@ func TestCLI_HelpStdoutUnknownFlagsAndEnvJSON(t *testing.T) {
 		t.Setenv("OATHGATE_OUTPUT", "json")
 		var stdout, stderr bytes.Buffer
 		code := run([]string{"--bogus-flag"}, &stdout, &stderr)
-		if code != ux.ExitUsageErr || stdout.Len() != 0 {
+		if code != exitUsageErr || stdout.Len() != 0 {
 			t.Fatalf("expected ExitUsageErr with empty stdout, got code=%d out=%q err=%q", code, stdout.String(), stderr.String())
 		}
 		var ff ux.FixForwardError
@@ -123,14 +124,14 @@ func TestCLI_HelpStdoutUnknownFlagsAndEnvJSON(t *testing.T) {
 		t.Setenv("OATHGATE_OUTPUT", "json")
 		var stdout, stderr bytes.Buffer
 		code := run([]string{"--bogus-flag", "--json=false"}, &stdout, &stderr)
-		if code != ux.ExitUsageErr || strings.HasPrefix(strings.TrimSpace(stderr.String()), "{") {
+		if code != exitUsageErr || strings.HasPrefix(strings.TrimSpace(stderr.String()), "{") {
 			t.Fatalf("expected plain text error with --json=false, got code=%d err=%q", code, stderr.String())
 		}
 	})
 
 	t.Run("version --json includes provenance", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
-		if code := run([]string{"version", "--json"}, &stdout, &stderr); code != ux.ExitOK {
+		if code := run([]string{"version", "--json"}, &stdout, &stderr); code != exitOK {
 			t.Fatalf("version --json exit=%d err=%q", code, stderr.String())
 		}
 		var out map[string]string
@@ -158,7 +159,7 @@ func TestCLI_HelpStdoutUnknownFlagsAndEnvJSON(t *testing.T) {
 		}
 		for _, args := range cases {
 			var stdout, stderr bytes.Buffer
-			if code := run(args, &stdout, &stderr); code != ux.ExitUsageErr {
+			if code := run(args, &stdout, &stderr); code != exitUsageErr {
 				t.Fatalf("args %v exit=%d, want ExitUsageErr (err=%q)", args, code, stderr.String())
 			}
 		}
@@ -169,7 +170,7 @@ func TestCLI_DoctorReadOnlyAndFailClosed(t *testing.T) {
 	// 1. Pristine home: must NOT create directory, reports uninitialized, fails under --strict.
 	uninitHome := filepath.Join(t.TempDir(), "not-created-yet")
 	var stdout, stderr bytes.Buffer
-	if code := run([]string{"doctor", "--home", uninitHome, "--json"}, &stdout, &stderr); code != ux.ExitOK {
+	if code := run([]string{"doctor", "--home", uninitHome, "--json"}, &stdout, &stderr); code != exitOK {
 		t.Fatalf("doctor uninit exit=%d err=%q", code, stderr.String())
 	}
 	if _, err := os.Lstat(uninitHome); !os.IsNotExist(err) {
@@ -188,7 +189,7 @@ func TestCLI_DoctorReadOnlyAndFailClosed(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"doctor", "--home", uninitHome, "--strict", "--json"}, &stdout, &stderr); code == ux.ExitOK {
+	if code := run([]string{"doctor", "--home", uninitHome, "--strict", "--json"}, &stdout, &stderr); code == exitOK {
 		t.Fatalf("expected non-zero exit for doctor --strict on uninitialized home")
 	}
 
@@ -199,7 +200,7 @@ func TestCLI_DoctorReadOnlyAndFailClosed(t *testing.T) {
 	}
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"doctor", "--home", badHome, "--json"}, &stdout, &stderr); code != ux.ExitSecurityErr {
+	if code := run([]string{"doctor", "--home", badHome, "--json"}, &stdout, &stderr); code != exitSecurityErr {
 		t.Fatalf("expected ExitSecurityErr on 0777 store dir, got %d (out=%q err=%q)", code, stdout.String(), stderr.String())
 	}
 
@@ -210,7 +211,7 @@ func TestCLI_DoctorReadOnlyAndFailClosed(t *testing.T) {
 	_ = os.Symlink(target, filepath.Join(symHome, "ledger.db"))
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"doctor", "--home", symHome, "--json"}, &stdout, &stderr); code != ux.ExitSecurityErr {
+	if code := run([]string{"doctor", "--home", symHome, "--json"}, &stdout, &stderr); code != exitSecurityErr {
 		t.Fatalf("expected ExitSecurityErr on symlinked ledger.db, got %d (out=%q err=%q)", code, stdout.String(), stderr.String())
 	}
 
@@ -229,7 +230,7 @@ func TestCLI_DoctorReadOnlyAndFailClosed(t *testing.T) {
 	_ = os.Symlink(victim, filepath.Join(walSymHome, "ledger.db-shm"))
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"doctor", "--home", walSymHome, "--json"}, &stdout, &stderr); code != ux.ExitSecurityErr {
+	if code := run([]string{"doctor", "--home", walSymHome, "--json"}, &stdout, &stderr); code != exitSecurityErr {
 		t.Fatalf("expected ExitSecurityErr on symlinked ledger.db-shm, got %d (out=%q err=%q)", code, stdout.String(), stderr.String())
 	}
 	if raw, _ := os.ReadFile(victim); string(raw) != "KEEP-ME" {
@@ -249,7 +250,7 @@ func TestCLI_DoctorReadOnlyAndFailClosed(t *testing.T) {
 	}
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"doctor", "--home", writableDBHome, "--json"}, &stdout, &stderr); code != ux.ExitSecurityErr {
+	if code := run([]string{"doctor", "--home", writableDBHome, "--json"}, &stdout, &stderr); code != exitSecurityErr {
 		t.Fatalf("expected ExitSecurityErr on 0666 ledger.db, got %d (out=%q err=%q)", code, stdout.String(), stderr.String())
 	}
 	if fi, err := os.Lstat(dbFile); err != nil || fi.Mode().Perm() != 0o666 {
@@ -262,7 +263,7 @@ func TestCLI_DoctorReadOnlyAndFailClosed(t *testing.T) {
 	_ = os.WriteFile(zeroDB, nil, 0o600)
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"doctor", "--home", zeroHome, "--json"}, &stdout, &stderr); code == ux.ExitOK {
+	if code := run([]string{"doctor", "--home", zeroHome, "--json"}, &stdout, &stderr); code == exitOK {
 		t.Fatalf("expected non-zero exit on 0-byte ledger.db, got 0 (out=%q)", stdout.String())
 	}
 	if fi, err := os.Lstat(zeroDB); err != nil || fi.Size() != 0 {
@@ -274,7 +275,7 @@ func TestCLI_DoctorReadOnlyAndFailClosed(t *testing.T) {
 	_ = os.Chmod(looseHome, 0o755)
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"doctor", "--home", looseHome, "--json"}, &stdout, &stderr); code == ux.ExitOK {
+	if code := run([]string{"doctor", "--home", looseHome, "--json"}, &stdout, &stderr); code == exitOK {
 		t.Fatalf("expected non-zero exit for existing 0755 store dir, got 0 (out=%q)", stdout.String())
 	}
 
@@ -283,7 +284,7 @@ func TestCLI_DoctorReadOnlyAndFailClosed(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 	code := run([]string{"branch", "-", "og-20261211-12345678", "--home", branchHome}, &stdout, &stderr)
-	if code != ux.ExitPolicyDeny {
+	if code != exitPolicyDeny {
 		t.Fatalf("expected ExitPolicyDeny for invalid snap ID '-', got %d (out=%q err=%q)", code, stdout.String(), stderr.String())
 	}
 }
@@ -300,7 +301,7 @@ func TestCLI_VerifyTamperDryRunDoctorFixAndCompletion(t *testing.T) {
 
 	// 1. snap -q outputs bare snap ID.
 	code := run([]string{"snap", "-m", "v1", "-q", "--dir", wt, "--home", home}, &stdout, &stderr)
-	if code != ux.ExitOK {
+	if code != exitOK {
 		t.Fatalf("snap -q exit=%d err=%q", code, stderr.String())
 	}
 	snap1 := strings.TrimSpace(stdout.String())
@@ -313,7 +314,7 @@ func TestCLI_VerifyTamperDryRunDoctorFixAndCompletion(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 	code = run([]string{"snap", "-m", "v2", "-q", "--dir", wt, "--home", home}, &stdout, &stderr)
-	if code != ux.ExitOK {
+	if code != exitOK {
 		t.Fatalf("snap2 exit=%d err=%q", code, stderr.String())
 	}
 	snap2 := strings.TrimSpace(stdout.String())
@@ -321,8 +322,8 @@ func TestCLI_VerifyTamperDryRunDoctorFixAndCompletion(t *testing.T) {
 	// 3. Verify latest passes cleanly.
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"verify", "latest", "--dir", wt, "--home", home, "--json"}, &stdout, &stderr); code != ux.ExitOK {
-		t.Fatalf("verify latest exit=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	if c := run([]string{"verify", "latest", "--dir", wt, "--home", home, "--json"}, &stdout, &stderr); c != exitOK {
+		t.Fatalf("verify latest exit=%d out=%q err=%q", c, stdout.String(), stderr.String())
 	}
 	var vrep engine.VerifyReport
 	if err := json.Unmarshal(stdout.Bytes(), &vrep); err != nil {
@@ -336,8 +337,8 @@ func TestCLI_VerifyTamperDryRunDoctorFixAndCompletion(t *testing.T) {
 	_ = os.WriteFile(targetFile, []byte("dirty-v3\n"), 0o600)
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"rewind", snap1, "--dry-run", "--dir", wt, "--home", home, "--json"}, &stdout, &stderr); code != ux.ExitOK {
-		t.Fatalf("rewind --dry-run exit=%d err=%q", code, stderr.String())
+	if c := run([]string{"rewind", snap1, "--dry-run", "--dir", wt, "--home", home, "--json"}, &stdout, &stderr); c != exitOK {
+		t.Fatalf("rewind --dry-run exit=%d err=%q", c, stderr.String())
 	}
 	var rwRes engine.RewindResult
 	if err := json.Unmarshal(stdout.Bytes(), &rwRes); err != nil || !rwRes.DryRun || rwRes.PlannedDiff == nil {
@@ -350,8 +351,8 @@ func TestCLI_VerifyTamperDryRunDoctorFixAndCompletion(t *testing.T) {
 	// 5. GC --dry-run reports would_remove without deleting snapshots.
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"gc", "--max-snaps", "1", "--dry-run", "--home", home, "--json"}, &stdout, &stderr); code != ux.ExitOK {
-		t.Fatalf("gc --dry-run exit=%d err=%q", code, stderr.String())
+	if c := run([]string{"gc", "--max-snaps", "1", "--dry-run", "--home", home, "--json"}, &stdout, &stderr); c != exitOK {
+		t.Fatalf("gc --dry-run exit=%d err=%q", c, stderr.String())
 	}
 	var gcRep engine.GCReport
 	if err := json.Unmarshal(stdout.Bytes(), &gcRep); err != nil || !gcRep.DryRun || gcRep.Removed != 1 || len(gcRep.WouldRemove) != 1 {
@@ -360,8 +361,8 @@ func TestCLI_VerifyTamperDryRunDoctorFixAndCompletion(t *testing.T) {
 	// Verify snap1 still exists and verifies cleanly after gc --dry-run.
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"verify", snap1, "--home", home}, &stdout, &stderr); code != ux.ExitOK {
-		t.Fatalf("gc --dry-run deleted %s: exit=%d err=%q", snap1, code, stderr.String())
+	if c := run([]string{"verify", snap1, "--home", home}, &stdout, &stderr); c != exitOK {
+		t.Fatalf("gc --dry-run deleted %s: exit=%d err=%q", snap1, c, stderr.String())
 	}
 
 	// 6. Tamper stored snapshot and verify fails closed with exit 3.
@@ -391,7 +392,7 @@ func TestCLI_VerifyTamperDryRunDoctorFixAndCompletion(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"doctor", "--fix", "--dry-run", "--home", home, "--json"}, &stdout, &stderr); code == ux.ExitOK {
+	if code := run([]string{"doctor", "--fix", "--dry-run", "--home", home, "--json"}, &stdout, &stderr); code == exitOK {
 		t.Fatalf("expected non-zero on degraded dry-run, got 0")
 	}
 	if fi, _ := os.Lstat(home); fi.Mode().Perm() != 0o755 {
@@ -400,7 +401,7 @@ func TestCLI_VerifyTamperDryRunDoctorFixAndCompletion(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"doctor", "--fix", "--home", home, "--json"}, &stdout, &stderr); code != ux.ExitOK {
+	if code := run([]string{"doctor", "--fix", "--home", home, "--json"}, &stdout, &stderr); code != exitOK {
 		t.Fatalf("doctor --fix exit=%d out=%q err=%q", code, stdout.String(), stderr.String())
 	}
 	if fi, _ := os.Lstat(home); fi.Mode().Perm() != 0o700 {
@@ -419,14 +420,14 @@ func TestCLI_VerifyTamperDryRunDoctorFixAndCompletion(t *testing.T) {
 	_ = os.Symlink(symTarget, filepath.Join(home, "locks", "evil.lock"))
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"doctor", "--fix", "--home", home, "--json"}, &stdout, &stderr); code != ux.ExitSecurityErr {
+	if code := run([]string{"doctor", "--fix", "--home", home, "--json"}, &stdout, &stderr); code != exitSecurityErr {
 		t.Fatalf("expected ExitSecurityErr for symlink in locks/, got %d (err=%q)", code, stderr.String())
 	}
 
 	// 8. --error-format=json emits FixForwardError JSON on stderr.
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"--nope", "--error-format=json"}, &stdout, &stderr); code != ux.ExitUsageErr {
+	if code := run([]string{"--nope", "--error-format=json"}, &stdout, &stderr); code != exitUsageErr {
 		t.Fatalf("expected ExitUsageErr, got %d", code)
 	}
 	if err := json.Unmarshal(stderr.Bytes(), &ff); err != nil || ff.Code != "OATHGATE_UNKNOWN_FLAG" {
@@ -437,13 +438,13 @@ func TestCLI_VerifyTamperDryRunDoctorFixAndCompletion(t *testing.T) {
 	for _, sh := range []string{"bash", "zsh", "fish"} {
 		stdout.Reset()
 		stderr.Reset()
-		if code := run([]string{"completion", sh}, &stdout, &stderr); code != ux.ExitOK || !strings.Contains(stdout.String(), "oathgate") {
+		if code := run([]string{"completion", sh}, &stdout, &stderr); code != exitOK || !strings.Contains(stdout.String(), "oathgate") {
 			t.Fatalf("completion %s failed: code=%d out=%q err=%q", sh, code, stdout.String(), stderr.String())
 		}
 	}
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"completion", "powershell"}, &stdout, &stderr); code != ux.ExitUsageErr {
+	if code := run([]string{"completion", "powershell"}, &stdout, &stderr); code != exitUsageErr {
 		t.Fatalf("completion powershell exit=%d, want ExitUsageErr", code)
 	}
 
@@ -455,7 +456,7 @@ func TestCLI_VerifyTamperDryRunDoctorFixAndCompletion(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(gitWT, ".git", "config"), []byte("[core]\n\tbare = false\n"), 0o600)
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"snap", "-m", "with-git", "-q", "--dir", gitWT, "--home", gitHome}, &stdout, &stderr); code != ux.ExitOK {
+	if code := run([]string{"snap", "-m", "with-git", "-q", "--dir", gitWT, "--home", gitHome}, &stdout, &stderr); code != exitOK {
 		t.Fatalf("snap with .git failed: code=%d err=%q", code, stderr.String())
 	}
 	gitSnapID := strings.TrimSpace(stdout.String())
@@ -476,12 +477,12 @@ func TestCLI_VerifyTamperDryRunDoctorFixAndCompletion(t *testing.T) {
 	_ = os.Chmod(worldHome, 0o777)
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"doctor", "--fix", "--dry-run", "--home", worldHome, "--error-format=json"}, &stdout, &stderr); code != ux.ExitSecurityErr {
+	if code := run([]string{"doctor", "--fix", "--dry-run", "--home", worldHome, "--error-format=json"}, &stdout, &stderr); code != exitSecurityErr {
 		t.Fatalf("expected ExitSecurityErr 126 on 0777 store under --fix --dry-run, got %d (out=%q err=%q)", code, stdout.String(), stderr.String())
 	}
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"doctor", "--home", home, "--error-format=json"}, &stdout, &stderr); code == ux.ExitUsageErr {
+	if code := run([]string{"doctor", "--home", home, "--error-format=json"}, &stdout, &stderr); code == exitUsageErr {
 		t.Fatalf("doctor --error-format=json should not exit 2 as unknown flag: err=%q", stderr.String())
 	}
 }
@@ -496,7 +497,7 @@ func TestCLI_CheckpointAndDiffSelfOverwrite(t *testing.T) {
 	}
 
 	var stdout, stderr bytes.Buffer
-	if code := run([]string{"checkpoint", "-m", "pre-skill-install", "-q", "--dir", wt, "--home", home}, &stdout, &stderr); code != ux.ExitOK {
+	if code := run([]string{"checkpoint", "-m", "pre-skill-install", "-q", "--dir", wt, "--home", home}, &stdout, &stderr); code != exitOK {
 		t.Fatalf("checkpoint exit=%d err=%q", code, stderr.String())
 	}
 	snapID := strings.TrimSpace(stdout.String())
@@ -511,7 +512,7 @@ func TestCLI_CheckpointAndDiffSelfOverwrite(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
-	if code := run([]string{"diff", snapID, "--dir", wt, "--home", home, "--json"}, &stdout, &stderr); code != ux.ExitOK {
+	if code := run([]string{"diff", snapID, "--dir", wt, "--home", home, "--json"}, &stdout, &stderr); code != exitOK {
 		t.Fatalf("diff exit=%d err=%q", code, stderr.String())
 	}
 	var diff engine.DiffSummary
@@ -520,5 +521,35 @@ func TestCLI_CheckpointAndDiffSelfOverwrite(t *testing.T) {
 	}
 	if diff.Modified != 1 || len(diff.Entries) != 1 || diff.Entries[0].Path != "SKILL.md" || diff.Entries[0].Status != "modified" {
 		t.Fatalf("unexpected diff summary for self-overwritten SKILL.md: %+v", diff)
+	}
+}
+
+func TestCLI_EscapingSymlinkHintIsRunnable(t *testing.T) {
+	var stderr bytes.Buffer
+	code := renderErr(&stderr, cloner.ErrEscapingSymlink, false, false)
+	if code != exitSecurityErr {
+		t.Fatalf("expected exit %d, got %d", exitSecurityErr, code)
+	}
+	if strings.Contains(stderr.String(), "oathgate explain") {
+		t.Fatalf("unexpected non-existent explain hint in stderr: %q", stderr.String())
+	}
+}
+
+func TestCLI_SnapSymlinkedOrPermissiveLockExits126(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "og-home")
+	wt := t.TempDir()
+	_ = os.WriteFile(filepath.Join(wt, "a.txt"), []byte("hi\n"), 0o600)
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"snap", "-m", "init", "--dir", wt, "--home", home, "--json"}, &stdout, &stderr); code != exitOK {
+		t.Fatalf("initial snap failed: %d %s", code, stderr.String())
+	}
+	locksDir := filepath.Join(home, "locks")
+	if err := os.Chmod(locksDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"snap", "-m", "raced", "--dir", wt, "--home", home, "--json"}, &stdout, &stderr); code != exitSecurityErr {
+		t.Fatalf("expected exitSecurityErr (%d) on writable locks dir, got %d (stderr=%q)", exitSecurityErr, code, stderr.String())
 	}
 }

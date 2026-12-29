@@ -280,3 +280,39 @@ func FuzzValidateBytes(f *testing.F) {
 		}
 	})
 }
+
+func TestEPVP_ErrorMessagesNeverEchoUnknownPolicyKeys(t *testing.T) {
+	unknownKey := "custom_secret_key_probe_991122"
+	_, _, err := LoadFromEnvValue(`{"require_open_root":true,"deny_symlink_escape":true,"`+unknownKey+`":1}`, true)
+	if err == nil {
+		t.Fatal("expected unknown policy key rejection")
+	}
+	if strings.Contains(err.Error(), unknownKey) {
+		t.Fatalf("error leaked unknown policy key %q: %v", unknownKey, err)
+	}
+	resp := ValidateBytes([]byte(`{"protocol_version":"1.0","tool":"oathgate","policy":{"require_open_root":true,"deny_symlink_escape":true,"` + unknownKey + `":1}}`))
+	if resp.Valid || len(resp.Errors) == 0 || resp.Errors[0].Field != "policy" {
+		t.Fatalf("expected redacted Field=policy on UNKNOWN_FIELD, got %+v", resp)
+	}
+}
+
+func TestValidate_PreservesSecondarySemanticsOnSchemaError(t *testing.T) {
+	resp := ValidateBytes([]byte(`{"protocol_version":"1.0","tool":"oathgate","policy":{"require_open_root":false,"max_snapshots":999999}}`))
+	if resp.Valid {
+		t.Fatal("expected invalid response")
+	}
+	if len(resp.Warnings) == 0 {
+		t.Fatalf("expected require_open_root=false warning to be preserved alongside schema error, got %+v", resp)
+	}
+}
+
+func TestValidate_SkipsSemanticsOnOversizedOrMalformedJSON(t *testing.T) {
+	oversized := bytes.Repeat([]byte(" "), MaxEnvPolicyBytes+10)
+	if errs, warns := ValidatePolicyBlock(oversized); len(errs) == 0 || len(warns) != 0 {
+		t.Fatalf("expected parse error and no warnings on oversized policy, got errs=%+v warns=%+v", errs, warns)
+	}
+	deep := []byte(`{"require_open_root":false,"x":` + strings.Repeat("[", 32) + strings.Repeat("]", 32) + `}`)
+	if errs, warns := ValidatePolicyBlock(deep); len(errs) == 0 || len(warns) != 0 {
+		t.Fatalf("expected parse error and no warnings on deeply nested policy, got errs=%+v warns=%+v", errs, warns)
+	}
+}
