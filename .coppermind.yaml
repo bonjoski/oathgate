@@ -1,6 +1,6 @@
 scope: bonjoski/oathgate
 paths:
-  pkg/cloner: bonjoski/oathgate/cloner
-  pkg/ledger: bonjoski/oathgate/ledger
-  pkg/engine: bonjoski/oathgate/engine
+  internal/cloner: bonjoski/oathgate/cloner
+  internal/ledger: bonjoski/oathgate/ledger
+  internal/engine: bonjoski/oathgate/engine
 require_test_proof: true

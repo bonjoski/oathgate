@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bonjoski/oathgate/pkg/ledger"
+	"github.com/bonjoski/oathgate/internal/ledger"
 )
 
 func TestLockWorktree_RespectsContextCancellation(t *testing.T) {

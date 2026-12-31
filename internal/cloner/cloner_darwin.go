@@ -37,25 +37,15 @@ func (c *darwinCloner) CloneTree(ctx context.Context, srcRoot, dstRoot string, o
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(dstRoot, 0o700); err != nil {
-		return nil, err
+	if mkErr := os.MkdirAll(dstRoot, 0o700); mkErr != nil {
+		return nil, mkErr
 	}
 	realDst, err := filepath.EvalSymlinks(dstRoot)
 	if err != nil {
 		return nil, err
 	}
 
-	// If any skipped relative path (like .git/index.lock) is present inside a top-level dir,
-	// clone those top-level dirs via safe tree copy while still using O(1) clonefile for all other top-level entries!
-	topNeedsSelective := make(map[string]bool)
-	for rel := range rep.skippedRelHits {
-		top := rel
-		if idx := firstSlash(rel); idx > 0 {
-			top = rel[:idx]
-		}
-		topNeedsSelective[top] = true
-	}
-
+	topNeedsSelective := selectiveTopDirs(rep.skippedRelHits)
 	entries, err := os.ReadDir(realSrc)
 	if err != nil {
 		return nil, err
@@ -75,15 +65,7 @@ func (c *darwinCloner) CloneTree(ctx context.Context, srcRoot, dstRoot string, o
 		dstEntry := filepath.Join(realDst, name)
 
 		if topNeedsSelective[name] {
-			subOpts := opts
-			subOpts.SkipTop = map[string]bool{}
-			subOpts.SkipRel = mergeSkipMaps(rebaseSkipRel(opts.SkipRel, name), rebaseSkipRel(rep.skippedRelHits, name))
-			subOpts.ExcludedPaths = rebaseExcludedPaths(opts.ExcludedPaths, name)
-			subRep, verr := ValidateTree(ctx, srcEntry, subOpts)
-			if verr != nil {
-				return nil, verr
-			}
-			if _, cerr := copyTreeSafe(ctx, srcEntry, dstEntry, subOpts, subRep, nil, ""); cerr != nil {
+			if cerr := cloneSelectiveSubdir(ctx, name, srcEntry, dstEntry, opts, rep.skippedRelHits); cerr != nil {
 				return nil, cerr
 			}
 			usedFallback = true
@@ -91,30 +73,19 @@ func (c *darwinCloner) CloneTree(ctx context.Context, srcRoot, dstRoot string, o
 		}
 
 		// O(1) APFS clonefile(2) with CLONE_NOFOLLOW — never dereferences symlinks.
-		err := unix.Clonefile(srcEntry, dstEntry, unix.CLONE_NOFOLLOW)
-		if err == nil {
+		if cerr := unix.Clonefile(srcEntry, dstEntry, unix.CLONE_NOFOLLOW); cerr == nil {
 			usedAPFS = true
 			continue
-		}
-		if errors.Is(err, syscall.EXDEV) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EOPNOTSUPP) {
+		} else if errors.Is(cerr, syscall.EXDEV) || errors.Is(cerr, syscall.ENOTSUP) || errors.Is(cerr, syscall.EOPNOTSUPP) {
 			// Cross-volume or non-APFS filesystem: fall back cleanly to OpenRoot copy.
 			return copyTreeSafe(ctx, realSrc, realDst, opts, rep, nil, "")
+		} else {
+			return nil, fmt.Errorf("clonefile(%q -> %q): %w", name, dstEntry, cerr)
 		}
-		return nil, fmt.Errorf("clonefile(%q -> %q): %w", name, dstEntry, err)
 	}
 
-	// Unconditionally strip setuid/setgid/sticky bits from any cloned entries via os.OpenRoot.
-	if len(rep.specialBitPaths) > 0 {
-		dRoot, err := os.OpenRoot(realDst)
-		if err != nil {
-			return nil, err
-		}
-		for _, rel := range rep.specialBitPaths {
-			if fi, serr := dRoot.Lstat(rel); serr == nil && fi.Mode()&os.ModeSymlink == 0 {
-				_ = dRoot.Chmod(rel, stripSpecialMode(fi.Mode()))
-			}
-		}
-		_ = dRoot.Close()
+	if err := stripSpecialBitsInRoot(realDst, rep.specialBitPaths); err != nil {
+		return nil, err
 	}
 
 	backend := BackendAPFSClonefile
@@ -127,6 +98,60 @@ func (c *darwinCloner) CloneTree(ctx context.Context, srcRoot, dstRoot string, o
 		BytesLogical:   rep.bytesLogical,
 		SetuidStripped: len(rep.specialBitPaths),
 	}, nil
+}
+
+// selectiveTopDirs returns top-level directory names that contain skipped relative paths
+// (such as .git/index.lock) and must be cloned via safe tree copy rather than O(1) clonefile.
+func selectiveTopDirs(skipped map[string]bool) map[string]bool {
+	out := make(map[string]bool)
+	for rel := range skipped {
+		top := rel
+		if idx := firstSlash(rel); idx > 0 {
+			top = rel[:idx]
+		}
+		out[top] = true
+	}
+	return out
+}
+
+func cloneSelectiveSubdir(ctx context.Context, name, srcEntry, dstEntry string, opts CloneOptions, skippedHits map[string]bool) error {
+	subOpts := opts
+	subOpts.SkipTop = map[string]bool{}
+	subOpts.SkipRel = mergeSkipMaps(rebaseSkipRel(opts.SkipRel, name), rebaseSkipRel(skippedHits, name))
+	subOpts.ExcludedPaths = rebaseExcludedPaths(opts.ExcludedPaths, name)
+	subRep, err := ValidateTree(ctx, srcEntry, subOpts)
+	if err != nil {
+		return err
+	}
+	_, err = copyTreeSafe(ctx, srcEntry, dstEntry, subOpts, subRep, nil, "")
+	return err
+}
+
+// stripSpecialBitsInRoot unconditionally clears setuid/setgid/sticky bits from cloned entries via os.OpenRoot.
+func stripSpecialBitsInRoot(realDst string, specialBitPaths []string) error {
+	if len(specialBitPaths) == 0 {
+		return nil
+	}
+	dRoot, err := os.OpenRoot(realDst)
+	if err != nil {
+		return err
+	}
+	for _, rel := range specialBitPaths {
+		fi, serr := dRoot.Lstat(rel)
+		if serr != nil {
+			_ = dRoot.Close()
+			return fmt.Errorf("lstat %q for special-bit strip: %w", rel, serr)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			_ = dRoot.Close()
+			return fmt.Errorf("%w: unexpected symlink %q during special-bit strip", ErrEscapingSymlink, rel)
+		}
+		if cerr := dRoot.Chmod(rel, stripSpecialMode(fi.Mode())); cerr != nil {
+			_ = dRoot.Close()
+			return fmt.Errorf("chmod %q for special-bit strip: %w", rel, cerr)
+		}
+	}
+	return dRoot.Close()
 }
 
 func firstSlash(s string) int {

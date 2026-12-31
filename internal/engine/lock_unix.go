@@ -10,7 +10,7 @@ import (
 	"syscall"
 
 	"github.com/bonjoski/kit/uds"
-	"github.com/bonjoski/oathgate/pkg/ledger"
+	"github.com/bonjoski/oathgate/internal/ledger"
 )
 
 // VerifySafePathOwnershipAndWritable fails closed if path is owned by a foreign
@@ -20,9 +20,9 @@ func VerifySafePathOwnershipAndWritable(path string, fi os.FileInfo) error {
 	if !ok {
 		return nil
 	}
-	euid := uint32(os.Geteuid())
-	if st.Uid != euid && st.Uid != 0 {
-		return fmt.Errorf("%w: path %q owned by uid %d (expected %d)", ErrUnsafeHomeDir, path, st.Uid, euid)
+	uid := os.Geteuid()
+	if uid >= 0 && int64(st.Uid) != int64(uid) && st.Uid != 0 {
+		return fmt.Errorf("%w: path %q owned by uid %d (expected %d)", ErrUnsafeHomeDir, path, st.Uid, uid)
 	}
 	if fi.Mode().Perm()&0o022 != 0 {
 		return fmt.Errorf("%w: path %q is group/world writable (mode %04o)", ErrUnsafeHomeDir, path, fi.Mode().Perm())

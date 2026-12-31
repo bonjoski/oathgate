@@ -1,6 +1,6 @@
 //go:build unix
 
-package main
+package cli
 
 import (
 	"errors"
@@ -8,8 +8,8 @@ import (
 	"os"
 	"syscall"
 
-	"github.com/bonjoski/oathgate/pkg/engine"
-	"github.com/bonjoski/oathgate/pkg/ledger"
+	"github.com/bonjoski/oathgate/internal/engine"
+	"github.com/bonjoski/oathgate/internal/ledger"
 	"golang.org/x/sys/unix"
 )
 
@@ -34,9 +34,9 @@ func chmodDirNoFollow(dir string, mode os.FileMode) error {
 		return fmt.Errorf("%w: %s is not a directory", engine.ErrUnsafeHomeDir, dir)
 	}
 	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-		euid := uint32(os.Geteuid())
-		if st.Uid != euid && st.Uid != 0 {
-			return fmt.Errorf("%w: %q owned by uid %d (expected %d)", engine.ErrUnsafeHomeDir, dir, st.Uid, euid)
+		uid := os.Geteuid()
+		if uid >= 0 && int64(st.Uid) != int64(uid) && st.Uid != 0 {
+			return fmt.Errorf("%w: %q owned by uid %d (expected %d)", engine.ErrUnsafeHomeDir, dir, st.Uid, uid)
 		}
 	}
 	return f.Chmod(mode)
@@ -82,9 +82,9 @@ func chmodFileInRoot(dir, name string, mode os.FileMode) error {
 		return fmt.Errorf("%w: %s changed concurrently during inspection", ledger.ErrUnsafeLedger, name)
 	}
 	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-		euid := uint32(os.Geteuid())
-		if st.Uid != euid && st.Uid != 0 {
-			return fmt.Errorf("%w: %q owned by uid %d (expected %d)", ledger.ErrUnsafeLedger, name, st.Uid, euid)
+		uid := os.Geteuid()
+		if uid >= 0 && int64(st.Uid) != int64(uid) && st.Uid != 0 {
+			return fmt.Errorf("%w: %q owned by uid %d (expected %d)", ledger.ErrUnsafeLedger, name, st.Uid, uid)
 		}
 	}
 	return f.Chmod(mode)

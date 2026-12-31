@@ -20,7 +20,7 @@ func TestManifest_ParityWithRepoRootAndVersion(t *testing.T) {
 	}
 	embedded := ManifestBytes()
 	if !bytes.Equal(bytes.TrimSpace(rootBytes), bytes.TrimSpace(embedded)) {
-		t.Fatalf("embedded pkg/epvp/policy.manifest.json drifted from repo-root policy.manifest.json")
+		t.Fatalf("embedded internal/epvp/policy.manifest.json drifted from repo-root policy.manifest.json")
 	}
 
 	var doc map[string]any
@@ -227,9 +227,9 @@ func TestLoadFromEnv_FailClosedAndUnsetDefaults(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, active, err := LoadFromEnvValue(tc.raw, true)
-			if !active || !errors.Is(err, ErrPolicyInvalid) {
-				t.Fatalf("expected ErrPolicyInvalid for %s, got active=%t err=%v", tc.name, active, err)
+			_, isActive, loadErr := LoadFromEnvValue(tc.raw, true)
+			if !isActive || !errors.Is(loadErr, ErrPolicyInvalid) {
+				t.Fatalf("expected ErrPolicyInvalid for %s, got active=%t err=%v", tc.name, isActive, loadErr)
 			}
 		})
 	}

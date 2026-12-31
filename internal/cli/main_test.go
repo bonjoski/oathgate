@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"bytes"
@@ -9,8 +9,8 @@ import (
 	"testing"
 
 	"github.com/bonjoski/kit/ux"
-	"github.com/bonjoski/oathgate/pkg/cloner"
-	"github.com/bonjoski/oathgate/pkg/engine"
+	"github.com/bonjoski/oathgate/internal/cloner"
+	"github.com/bonjoski/oathgate/internal/engine"
 )
 
 func TestCLI_FullLifecycleWithTinmindBookmark(t *testing.T) {

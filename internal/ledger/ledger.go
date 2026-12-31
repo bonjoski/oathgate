@@ -45,12 +45,12 @@ func VerifyFilesSafe(dbPath string) error {
 		return err
 	}
 	for _, candidate := range []string{absPath, absPath + "-wal", absPath + "-shm"} {
-		fi, err := os.Lstat(candidate)
-		if os.IsNotExist(err) {
+		fi, lerr := os.Lstat(candidate)
+		if os.IsNotExist(lerr) {
 			continue
 		}
-		if err != nil {
-			return fmt.Errorf("%w: lstat %q: %v", ErrUnsafeLedger, candidate, err)
+		if lerr != nil {
+			return fmt.Errorf("%w: lstat %q: %w", ErrUnsafeLedger, candidate, lerr)
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("%w: ledger file %q", ErrSymlinkRefused, candidate)
@@ -58,8 +58,8 @@ func VerifyFilesSafe(dbPath string) error {
 		if !fi.Mode().IsRegular() {
 			return fmt.Errorf("%w: %q is not a regular file", ErrUnsafeLedger, candidate)
 		}
-		if err := verifyFileOwnershipAndModeUnix(candidate, fi); err != nil {
-			return err
+		if uerr := verifyFileOwnershipAndModeUnix(candidate, fi); uerr != nil {
+			return uerr
 		}
 	}
 	return nil
@@ -67,13 +67,13 @@ func VerifyFilesSafe(dbPath string) error {
 
 // InspectReadOnly validates dbPath (and any -wal/-shm sidecars) without mutating disk,
 // creating directories/files, chmodding permissions, or running schema migrations.
-func InspectReadOnly(dbPath string) (*HealthReport, error) {
+func InspectReadOnly(ctx context.Context, dbPath string) (*HealthReport, error) {
 	absPath, err := filepath.Abs(dbPath)
 	if err != nil {
 		return nil, err
 	}
-	if err := VerifyFilesSafe(absPath); err != nil {
-		return nil, err
+	if verr := VerifyFilesSafe(absPath); verr != nil {
+		return nil, verr
 	}
 	fi, err := os.Lstat(absPath)
 	if err != nil {
@@ -96,35 +96,35 @@ func InspectReadOnly(dbPath string) (*HealthReport, error) {
 
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
-		return nil, fmt.Errorf("%w: open read-only: %v", ErrCorruptLedger, err)
+		return nil, fmt.Errorf("%w: open read-only: %w", ErrCorruptLedger, err)
 	}
 	defer func() { _ = db.Close() }()
 	db.SetMaxOpenConns(1)
 
 	var checkRes string
-	if err := db.QueryRow(`PRAGMA quick_check`).Scan(&checkRes); err != nil {
-		return nil, fmt.Errorf("%w: PRAGMA quick_check: %v", ErrCorruptLedger, err)
+	if qerr := db.QueryRowContext(ctx, `PRAGMA quick_check`).Scan(&checkRes); qerr != nil {
+		return nil, fmt.Errorf("%w: PRAGMA quick_check: %w", ErrCorruptLedger, qerr)
 	}
 	if !strings.EqualFold(strings.TrimSpace(checkRes), "ok") {
 		return nil, fmt.Errorf("%w: PRAGMA quick_check returned %q", ErrCorruptLedger, checkRes)
 	}
 
 	var journalMode string
-	if err := db.QueryRow(`PRAGMA journal_mode`).Scan(&journalMode); err != nil {
-		return nil, fmt.Errorf("%w: PRAGMA journal_mode: %v", ErrCorruptLedger, err)
+	if jerr := db.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&journalMode); jerr != nil {
+		return nil, fmt.Errorf("%w: PRAGMA journal_mode: %w", ErrCorruptLedger, jerr)
 	}
 
 	var tableCount int
-	if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='snapshots'`).Scan(&tableCount); err != nil {
-		return nil, fmt.Errorf("%w: schema check: %v", ErrCorruptLedger, err)
+	if serr := db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='snapshots'`).Scan(&tableCount); serr != nil {
+		return nil, fmt.Errorf("%w: schema check: %w", ErrCorruptLedger, serr)
 	}
 	if tableCount == 0 {
 		return nil, fmt.Errorf("%w: missing required snapshots table in %q", ErrCorruptLedger, absPath)
 	}
 
-	hasDigestCol, err := tableHasColumn(db, "snapshots", "content_digest")
+	hasDigestCol, err := tableHasColumn(ctx, db, "snapshots", "content_digest")
 	if err != nil {
-		return nil, fmt.Errorf("%w: column check: %v", ErrCorruptLedger, err)
+		return nil, fmt.Errorf("%w: column check: %w", ErrCorruptLedger, err)
 	}
 	schemaVer := "v0.2.0"
 	if hasDigestCol {
@@ -168,7 +168,7 @@ type Snapshot struct {
 func NewSnapID() string {
 	var b [4]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("og-%s-%08x", time.Now().UTC().Format("20060102"), uint32(time.Now().UnixNano()))
+		return fmt.Sprintf("og-%s-%08x", time.Now().UTC().Format("20060102"), time.Now().UnixNano()&0xffffffff)
 	}
 	return fmt.Sprintf("og-%s-%s", time.Now().UTC().Format("20060102"), hex.EncodeToString(b[:]))
 }
@@ -188,29 +188,44 @@ type Store struct {
 
 // Open initializes (or opens) the SQLite WAL ledger at dbPath with strict non-symlink checks.
 func Open(dbPath string) (*Store, error) {
+	return OpenContext(context.Background(), dbPath)
+}
+
+// OpenContext initializes (or opens) the SQLite WAL ledger at dbPath using ctx for schema migration.
+func OpenContext(ctx context.Context, dbPath string) (*Store, error) {
 	absPath, err := filepath.Abs(dbPath)
 	if err != nil {
 		return nil, err
 	}
-	if err := VerifyFilesSafe(absPath); err != nil {
-		return nil, err
+	if verr := VerifyFilesSafe(absPath); verr != nil {
+		return nil, verr
 	}
-	if err := os.MkdirAll(filepath.Dir(absPath), 0o700); err != nil {
-		return nil, err
+	if mkErr := os.MkdirAll(filepath.Dir(absPath), 0o700); mkErr != nil {
+		return nil, mkErr
 	}
 
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)", absPath)
-	db, err := sql.Open("sqlite", dsn)
+	u := &url.URL{Scheme: "file", Path: filepath.ToSlash(absPath)}
+	q := url.Values{}
+	q.Add("_pragma", "journal_mode(WAL)")
+	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_pragma", "synchronous(NORMAL)")
+	q.Add("_pragma", "foreign_keys(ON)")
+	u.RawQuery = q.Encode()
+
+	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite ledger: %w", err)
 	}
 	db.SetMaxOpenConns(1)
 
-	if err := migrate(db); err != nil {
+	if merr := migrate(ctx, db); merr != nil {
 		_ = db.Close()
-		return nil, err
+		return nil, merr
 	}
-	_ = os.Chmod(absPath, 0o600)
+	if cerr := chmodFileNoFollow(filepath.Dir(absPath), filepath.Base(absPath), 0o600); cerr != nil {
+		_ = db.Close()
+		return nil, cerr
+	}
 	return &Store{db: db}, nil
 }
 
@@ -222,7 +237,7 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
-func migrate(db *sql.DB) error {
+func migrate(ctx context.Context, db *sql.DB) error {
 	const ddl = `
 CREATE TABLE IF NOT EXISTS snapshots (
 	id TEXT PRIMARY KEY,
@@ -249,32 +264,32 @@ CREATE TABLE IF NOT EXISTS snapshots (
 CREATE INDEX IF NOT EXISTS idx_snapshots_wt_created ON snapshots(worktree_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_snapshots_created ON snapshots(created_at DESC);
 `
-	if _, err := db.Exec(ddl); err != nil {
+	if _, err := db.ExecContext(ctx, ddl); err != nil {
 		return err
 	}
-	if _, err := db.Exec(`BEGIN IMMEDIATE`); err != nil {
+	if _, err := db.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
 		return err
 	}
-	hasDigest, err := tableHasColumn(db, "snapshots", "content_digest")
+	hasDigest, err := tableHasColumn(ctx, db, "snapshots", "content_digest")
 	if err != nil {
-		_, _ = db.Exec(`ROLLBACK`)
+		_, _ = db.ExecContext(ctx, `ROLLBACK`)
 		return err
 	}
 	if !hasDigest {
-		if _, err := db.Exec(`ALTER TABLE snapshots ADD COLUMN content_digest TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
-			_, _ = db.Exec(`ROLLBACK`)
-			return err
+		if _, aerr := db.ExecContext(ctx, `ALTER TABLE snapshots ADD COLUMN content_digest TEXT NOT NULL DEFAULT ''`); aerr != nil && !strings.Contains(strings.ToLower(aerr.Error()), "duplicate column name") {
+			_, _ = db.ExecContext(ctx, `ROLLBACK`)
+			return aerr
 		}
 	}
-	if _, err := db.Exec(`COMMIT`); err != nil {
-		_, _ = db.Exec(`ROLLBACK`)
-		return err
+	if _, cerr := db.ExecContext(ctx, `COMMIT`); cerr != nil {
+		_, _ = db.ExecContext(ctx, `ROLLBACK`)
+		return cerr
 	}
-	return migrateSHA512WorktreeIDs(db)
+	return migrateSHA512WorktreeIDs(ctx, db)
 }
 
-func tableHasColumn(db *sql.DB, table, col string) (bool, error) {
-	rows, err := db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+func tableHasColumn(ctx context.Context, db *sql.DB, table, col string) (bool, error) {
+	rows, err := db.QueryContext(ctx, fmt.Sprintf(`PRAGMA table_info(%s)`, table))
 	if err != nil {
 		return false, err
 	}
@@ -284,8 +299,8 @@ func tableHasColumn(db *sql.DB, table, col string) (bool, error) {
 		var name, ctype string
 		var notNull, pk int
 		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
-			return false, err
+		if serr := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); serr != nil {
+			return false, serr
 		}
 		if name == col {
 			return true, nil
@@ -297,8 +312,8 @@ func tableHasColumn(db *sql.DB, table, col string) (bool, error) {
 // migrateSHA512WorktreeIDs idempotently migrates legacy v0.1.0 worktree_id/repo_hash
 // digests to CNSA 2.0 SHA-512 using the persisted repo_root column so existing snapshots
 // remain queryable without retaining SHA-256 code.
-func migrateSHA512WorktreeIDs(db *sql.DB) error {
-	rows, err := db.Query(`SELECT DISTINCT repo_root, worktree_id, repo_hash FROM snapshots WHERE repo_root != ''`)
+func migrateSHA512WorktreeIDs(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx, `SELECT DISTINCT repo_root, worktree_id, repo_hash FROM snapshots WHERE repo_root != ''`)
 	if err != nil {
 		return err
 	}
@@ -310,9 +325,9 @@ func migrateSHA512WorktreeIDs(db *sql.DB) error {
 	var pending []rowItem
 	for rows.Next() {
 		var r rowItem
-		if err := rows.Scan(&r.repoRoot, &r.worktreeID, &r.repoHash); err != nil {
+		if serr := rows.Scan(&r.repoRoot, &r.worktreeID, &r.repoHash); serr != nil {
 			_ = rows.Close()
-			return err
+			return serr
 		}
 		wtSum := sha512.Sum512([]byte(r.repoRoot))
 		wantWT := hex.EncodeToString(wtSum[:8])
@@ -322,23 +337,23 @@ func migrateSHA512WorktreeIDs(db *sql.DB) error {
 			pending = append(pending, rowItem{repoRoot: r.repoRoot, worktreeID: wantWT, repoHash: wantRH})
 		}
 	}
-	if err := rows.Err(); err != nil {
+	if rerr := rows.Err(); rerr != nil {
 		_ = rows.Close()
-		return err
+		return rerr
 	}
 	_ = rows.Close()
 	if len(pending) == 0 {
 		return nil
 	}
-	tx, err := db.Begin()
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 	for _, p := range pending {
-		if _, err := tx.Exec(`UPDATE snapshots SET worktree_id = ?, repo_hash = ? WHERE repo_root = ?`,
-			p.worktreeID, p.repoHash, p.repoRoot); err != nil {
-			return err
+		if _, uerr := tx.ExecContext(ctx, `UPDATE snapshots SET worktree_id = ?, repo_hash = ? WHERE repo_root = ?`,
+			p.worktreeID, p.repoHash, p.repoRoot); uerr != nil {
+			return uerr
 		}
 	}
 	return tx.Commit()

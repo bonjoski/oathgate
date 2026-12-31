@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"encoding/json"
@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/bonjoski/oathgate/pkg/epvp"
 	"github.com/bonjoski/kit/ux"
+	"github.com/bonjoski/oathgate/internal/epvp"
 )
 
 func cmdPolicy(args []string, stdin io.Reader, stdout, stderr io.Writer) int {

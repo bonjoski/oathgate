@@ -11,9 +11,9 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/bonjoski/oathgate/pkg/cloner"
-	"github.com/bonjoski/oathgate/pkg/engine"
-	"github.com/bonjoski/oathgate/pkg/ledger"
+	"github.com/bonjoski/oathgate/internal/cloner"
+	"github.com/bonjoski/oathgate/internal/engine"
+	"github.com/bonjoski/oathgate/internal/ledger"
 	tmredact "github.com/bonjoski/tinmind/pkg/redact"
 )
 

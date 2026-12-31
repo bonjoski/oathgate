@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"bytes"
@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bonjoski/oathgate/pkg/engine"
-	"github.com/bonjoski/oathgate/pkg/epvp"
 	"github.com/bonjoski/kit/ux"
+	"github.com/bonjoski/oathgate/internal/engine"
+	"github.com/bonjoski/oathgate/internal/epvp"
 )
 
 func TestCLI_PolicyManifestAndValidate(t *testing.T) {
